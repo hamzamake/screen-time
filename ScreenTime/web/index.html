@@ -161,6 +161,7 @@ table.data td:last-child,table.data th:last-child{text-align:right;font-variant-
 .fill{height:100%;background:var(--accent);border-radius:3px;position:relative}
 .fill.open{position:absolute;left:0;top:0;background:var(--open)}
 .openlbl{color:var(--muted);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.voice-time{grid-column:2/4;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
 .chart .bar-open{fill:var(--open);pointer-events:none}
 .key{display:inline-flex;align-items:center;gap:6px;color:var(--ink2);font-size:12.5px}
 .key i{width:12px;height:12px;border-radius:3px;display:inline-block}
@@ -310,7 +311,7 @@ kbd{font:11px var(--font);border:1px solid var(--border);border-bottom-width:2px
   </div>
 
   <section class="tiles">
-    <div class="card tile hero"><div class="label">Total screen time</div><div class="value" id="tTotal">–</div><div class="sub" id="tTotalSub">&nbsp;</div></div>
+    <div class="card tile hero"><div class="label" id="tTotalLabel">Total screen time</div><div class="value" id="tTotal">–</div><div class="sub" id="tTotalSub">&nbsp;</div></div>
     <div class="card tile"><div class="label" id="tAvgLabel">Daily average</div><div class="value" id="tAvg">–</div><div class="sub" id="tAvgSub">&nbsp;</div></div>
     <div class="card tile"><div class="label">Most used app</div><div class="value" id="tApp">–</div><div class="sub" id="tAppSub">&nbsp;</div></div>
     <div class="card tile"><div class="label">Top website</div><div class="value" id="tSite">–</div><div class="sub" id="tSiteSub">&nbsp;</div></div>
@@ -358,10 +359,13 @@ kbd{font:11px var(--font);border:1px solid var(--border);border-bottom-width:2px
   <section class="lists">
     <div class="card">
       <div class="card-head"><h2>Apps</h2><span class="meta" id="appsMeta"></span><span class="spacer"></span>
+        <button class="link-btn" id="usageMode" aria-pressed="false" hidden>Combine usage</button>
         <button class="link-btn" id="appsSort" hidden></button>
+        <button class="link-btn" id="appsManage" title="Delete, hide or unhide several apps at once">Manage…</button>
         <input class="search" id="appSearch" type="search" placeholder="Search apps" aria-label="Search apps"></div>
       <div class="list-note" id="appsSuggest" hidden></div>
       <div class="list-note" id="appsNote" hidden></div>
+      <div class="list-note" id="voiceNote" hidden></div>
       <div class="rows" id="apps"></div>
     </div>
     <div class="card">
@@ -534,11 +538,15 @@ async function loadNow() {
   try {
     const n = await api.get('/api/now');
     const dot = $('liveDot'), text = $('liveText');
-    dot.className = 'dot ' + (n.state === 'active' || n.state === 'media' ? 'active' : n.state === 'paused' ? 'paused' : '');
+    dot.className = 'dot ' + (n.state === 'active' || n.state === 'media' || n.backgroundVoice ? 'active' : n.state === 'paused' ? 'paused' : '');
     if (n.state === 'active' || n.state === 'media') {
       text.innerHTML = n.app ? `Now: <b>${esc(n.app)}</b>${n.site ? ' · ' + esc(n.site) : ''}${n.state === 'media' ? ' (playing)' : ''}` : 'Tracking';
     } else {
       text.textContent = { idle: 'Idle: not counting', macro: 'Autoclicker or macro detected: only your own input counts', paused: pausedText(n.pausedUntil), locked: 'PC locked' }[n.state] || n.state;
+    }
+    if (n.backgroundVoice) {
+      if (n.state === 'idle') text.textContent = 'Tracking background voice';
+      else text.append(' · Background voice');
     }
     // The app was updated while this page was open: load the new dashboard.
     if (state.version && n.version && n.version !== state.version) { location.reload(); return; }
@@ -573,6 +581,16 @@ function render() {
   $('showHiddenLabel').textContent = d.hiddenCount ? `Show hidden (${d.hiddenCount})` : 'Show hidden';
 
   const days = toDN(d.to) - toDN(d.from) + 1;
+  $('tTotalLabel').textContent = d.combineBackgroundUsage ? 'Total app usage' : 'Total screen time';
+  const mode = $('usageMode');
+  mode.hidden = !(d.trackBackgroundVoice || d.backgroundMs || d.combineBackgroundUsage);
+  mode.textContent = d.combineBackgroundUsage ? 'Separate usage' : 'Combine usage';
+  mode.setAttribute('aria-pressed', String(!!d.combineBackgroundUsage));
+  const note = $('voiceNote');
+  note.hidden = !d.backgroundMs;
+  note.textContent = d.combineBackgroundUsage
+    ? `${fmtDur(d.backgroundMs)} of background voice included. Apps can overlap, so summed app usage can exceed elapsed time.`
+    : `Background voice · ${fmtDur(d.backgroundMs)}`;
   $('tTotal').textContent = fmtDur(d.total);
   if (d.prevTotal > 0 && d.total > 0 && state.preset !== 'all') {
     const diff = d.total - d.prevTotal, pct = Math.round(diff / d.prevTotal * 100);
@@ -590,7 +608,7 @@ function render() {
     $('tAvg').textContent = peak[1] ? hourLabel(peak[0]) : '–';
     $('tAvgSub').textContent = peak[1] ? fmtDur(peak[1]) + (state.filter ? ' of ' + state.filter.name : ' of use') : ' ';
   }
-  const ta = d.apps[0], ts = d.sites[0];
+  const ta = d.apps.find(a => a.ms > 0), ts = d.sites[0];
   $('tApp').textContent = ta ? ta.name : '–';
   $('tAppSub').textContent = ta ? fmtDur(ta.ms) : ' ';
   $('tSite').textContent = ts ? ts.domain : '–';
@@ -788,8 +806,14 @@ function renderChart() {
   const s = buildSeries(), el = $('chart');
   const sum = s.pts.reduce((a, p) => a + p.v, 0), openSum = s.pts.reduce((a, p) => a + (p.o || 0), 0);
   const unitName = { hour: 'By hour', day: 'By day', week: 'By week', month: 'By month' }[s.unit];
-  $('chartTitle').textContent = (state.filter ? state.filter.name : 'Screen time') + ' · ' + unitName.toLowerCase();
-  $('chartMeta').textContent = !state.filter ? '' : s.hasOpen ? `${fmtDur(sum)} used · ${fmtDur(openSum)} open in this period` : fmtDur(sum) + ' in this period';
+  const d = state.data;
+  $('chartTitle').textContent = (state.filter ? state.filter.name : d.combineBackgroundUsage ? 'App usage' : 'Screen time') + ' · ' + unitName.toLowerCase();
+  const voice = state.filter?.kind === 'app' && !d.combineBackgroundUsage
+    ? d.apps.find(a => a.id === state.filter.id)?.backgroundMs : 0;
+  const meta = [voice ? fmtDur(sum) + ' foreground' : fmtDur(sum) + ' used'];
+  if (voice) meta.push(fmtDur(voice) + ' background voice');
+  if (s.hasOpen) meta.push(fmtDur(openSum) + ' open');
+  $('chartMeta').textContent = state.filter ? meta.join(' · ') + ' in this period' : '';
   $('chartKey').innerHTML = s.hasOpen && !state.table
     ? '<span class="key"><i style="background:var(--accent)"></i>Usage</span> <span class="key" style="margin-left:8px"><i style="background:var(--open)"></i>Open</span>' : '';
   $('filterChip').innerHTML = state.filter
@@ -1015,6 +1039,7 @@ function renderList(kind, items, query) {
     const src = kind === 'apps' ? `/icon/app/${x.id}` : (x.icon || '');
     const img = src ? `<img src="${esc(src)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-letter="${letter}">` : letter;
     const lim = limitFor(k, x.id);
+    const voice = x.backgroundMs && !state.data.combineBackgroundUsage ? fmtDur(x.backgroundMs) + ' background voice' : '';
     const title = [x.path || name, hasOpen ? `Used ${fmtDur(x.ms)} · open ${fmtDur(x.openMs || 0)}` : '', x.original ? `Originally: ${x.original}` : '', x.merged ? 'Includes: ' + x.merged.map(m => m.name).join(', ') : '', 'Double-click the name to rename'].filter(Boolean).join('\n');
     return `<div class="row${x.id === sel ? ' sel' : ''}${x.hidden ? ' is-hidden' : ''}" data-id="${x.id}">
       <button class="row-main" title="${esc(title)}">
@@ -1024,6 +1049,7 @@ function renderList(kind, items, query) {
         <span class="barline"><span class="track">${hasOpen && x.openMs ? `<span class="fill open" style="width:${(x.openMs / top * 100).toFixed(1)}%"></span>` : ''}<span class="fill" style="width:${(x.ms / top * 100).toFixed(1)}%"></span></span>
         ${hasOpen ? `<span class="openlbl">${x.openMs ? 'open ' + fmtDur(x.openMs) : 'not open'}</span>` : ''}
         <span class="pct">${total ? Math.round(x.ms / total * 100) : 0}%</span></span>
+        ${voice ? `<span class="voice-time">${voice}</span>` : ''}
       </button>
       <button class="row-more" aria-label="More options for ${esc(name)}" aria-haspopup="menu" aria-expanded="false" title="More options"><svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="3.5" cy="9" r="2"/><circle cx="9" cy="9" r="2"/><circle cx="14.5" cy="9" r="2"/></svg></button>
     </div>`;
@@ -1099,6 +1125,7 @@ function openItemMenu(anchor, kind, item) {
     { label: lim ? `Daily limit: ${fmtDur(lim.minutes * M)}…` : 'Set daily limit…', run: () => editLimit(kind, item.id, name) },
     { label: kind === 'app' ? 'Merge with other apps…' : 'Merge with other websites…', run: () => mergeItem(kind, item.id) },
   ];
+  if (kind === 'app') entries.push({ label: 'Delete, hide or unhide…', run: () => manageApps([item.id]) });
   if (item.merged) {
     entries.push('-', { note: 'Merged into this one:' });
     for (const m of item.merged) entries.push({ label: `Separate “${m.name}”`, run: () => itemMenuAction(kind, m.id, 'unmerge') });
@@ -1294,6 +1321,78 @@ async function mergeItem(kind, id, preset = []) {
   return dlg;
 }
 
+/** Tick any number of apps, then delete them for good, hide them, or unhide them. Hidden apps are listed too. */
+async function manageApps(preset = []) {
+  let items;
+  try { items = await api.get('/api/items?kind=app'); } catch (e) { return alertBox('Something went wrong', e.message); }
+  const picked = new Set(preset.filter(p => items.some(i => i.id === p)));
+  // Ticked first, then hidden ones (so they're easy to find and unhide), then the rest.
+  items.sort((a, b) => picked.has(b.id) - picked.has(a.id) || !!b.hidden - !!a.hidden);
+  const label = i => esc(i.name) + (i.hint ? ` <small>${esc(i.hint)}</small>` : '') + (i.kids?.length ? ` <small>+${i.kids.length} merged</small>` : '') + (i.hidden ? ' <span class="badge">hidden</span>' : '');
+  const nHidden = items.filter(i => i.hidden).length;
+  const renderPick = () => {
+    const q = $('mq').value.trim().toLowerCase();
+    const rows = items.filter(o => picked.has(o.id) || !q || (o.name + ' ' + (o.hint || '')).toLowerCase().includes(q));
+    $('mlist').innerHTML = rows.length
+      ? rows.map(o => `<label><input type="checkbox" value="${o.id}"${picked.has(o.id) ? ' checked' : ''}> <span>${label(o)}</span></label>`).join('')
+      : '<div class="none">No apps match.</div>';
+    $('mlist').querySelectorAll('input').forEach(c => c.onchange = () => { c.checked ? picked.add(+c.value) : picked.delete(+c.value); count(); });
+  };
+  const count = () => { $('mcount').textContent = picked.size ? `${picked.size} app${picked.size === 1 ? '' : 's'} ticked.` : 'Tick the apps you want to change.'; };
+  const need = () => { if (!picked.size) throw new Error('Tick at least one app first.'); return [...picked]; };
+  const nameOf = id => items.find(i => i.id === id)?.name || '';
+  const bulk = async (ids, action) => {
+    try { for (const id of ids) await api.post('/api/item', { kind: 'app', id, action }); }
+    finally {
+      if (state.filter && state.filter.kind === 'app' && ids.includes(state.filter.id)) state.filter = null;
+      load(); loadSuggest();
+    }
+  };
+  const flip = (action, undo) => guarded(async () => {
+    const ids = need();
+    await bulk(ids, action);
+    showNote('app', `${action === 'hide' ? 'Hid' : 'Unhid'} ${ids.length === 1 ? '“' + esc(nameOf(ids[0])) + '”' : ids.length + ' apps'}.`, () => bulk(ids, undo));
+  });
+
+  const dlg = openDialog({
+    title: 'Manage apps',
+    body: `<p>Tick apps, then choose what to do with them.${nHidden ? ` Hidden apps are listed first so you can unhide them.` : ''}</p>
+           <input type="text" id="mq" placeholder="Search apps" aria-label="Search apps">
+           <div class="pick" id="mlist" role="group" aria-label="Apps"></div>
+           <p id="mcount" style="margin:4px 0 0"></p>
+           <p style="font-size:12.5px;margin:8px 0 0"><b>Hide</b> keeps the time but leaves it out of your stats (you can unhide it any time). <b>Delete</b> erases all recorded time for good.</p>`,
+    actions: [
+      { label: 'Hide', primary: true, run: flip('hide', 'unhide') },
+      { label: 'Unhide', run: flip('unhide', 'hide') },
+      { label: 'Delete…', danger: true, left: true, run: guarded(async () => {
+        const ids = need();
+        const names = ids.slice(0, 5).map(id => '“' + esc(nameOf(id)) + '”').join(', ') + (ids.length > 5 ? ` and ${ids.length - 5} more` : '');
+        setTimeout(() => confirmDelete(ids, names), 0);   // after this dialog closes
+      }) },
+      { label: 'Cancel' },
+    ],
+  });
+  $('mq').oninput = renderPick;
+  $('mq').onkeydown = e => { if (e.key === 'Enter') e.preventDefault(); };
+  renderPick();
+  count();
+
+  async function confirmDelete(ids, names) {
+    await openDialog({
+      title: `Delete ${ids.length} app${ids.length === 1 ? '' : 's'} for good?`,
+      body: `<p>${names}</p><p>All their recorded time (and anything merged into them) is erased. This can't be undone, except by restoring a backup from the data folder. If an app runs again, it starts from zero.</p>
+             <p>To keep the time but leave it out of your stats, use <b>Hide</b> instead.</p>`,
+      actions: [
+        { label: 'Delete for good', danger: true, run: guarded(async () => {
+          await bulk(ids, 'delete');
+        }) },
+        { label: 'Cancel' },
+      ],
+    });
+  }
+  return dlg;
+}
+
 /** Merges ids into target and offers Undo, which also puts back whatever was merged into each of them before. */
 async function mergeIds(kind, ids, target, items) {
   const before = ids.map(id => ({ id, kids: items.find(i => i.id === id)?.kids || [] }));
@@ -1399,25 +1498,66 @@ function showImportResult(r) {
   });
 }
 
-// ---- settings ----
+// ---- settings and first-run tutorial ----
+const trackingToggles = [
+  ['sVoice', 'trackBackgroundVoice', 'Track background voice',
+    'Count apps that use your microphone or keep a Discord audio stream active while you’re in another window. Screen Time only checks whether a stream is active.'],
+  ['sOpen', 'trackOpen', 'Track open time',
+    'See how long each app window or website tab stays open alongside its usage.'],
+  ['sMedia', 'countMedia', 'Keep counting while the focused app plays sound',
+    'Keep tracking a video or call in the foreground while you’re away from the mouse and keyboard.'],
+  ['sMacro', 'ignoreMacros', 'Ignore autoclickers and macros',
+    'Only your own keyboard and mouse input keeps you active. Turn this off if you control this PC remotely.'],
+  ['sAuto', 'autoStart', 'Start with Windows', 'Start tracking automatically when you sign in.'],
+];
+
+function trackingSettings(st) {
+  const minutes = [...new Set([1, 2, 3, 5, 10, 15, 30, st.idleMinutes])].sort((a, b) => a - b);
+  const opt = m => `<option value="${m}"${m === st.idleMinutes ? ' selected' : ''}>${m} minute${m === 1 ? '' : 's'}</option>`;
+  return trackingToggles.map(([id, key, title, help]) =>
+    `<label class="setting"><input type="checkbox" id="${id}"${st[key] ? ' checked' : ''}>
+      <span><b>${title}</b><small>${help}</small></span></label>`).join('') + `
+    <label for="sUsage">Background usage view</label>
+    <select id="sUsage"><option value="separate">Separate foreground and background</option>
+      <option value="combine"${st.combineBackgroundUsage ? ' selected' : ''}>Combine foreground and background</option></select>
+    <label for="sIdle">Idle timeout for focused apps</label>
+    <select id="sIdle">${minutes.map(opt).join('')}</select>`;
+}
+
+async function showWelcome(st) {
+  const complete = settings => api.post('/api/settings', { ...settings, completeWelcome: true });
+  const skip = { label: 'Skip tutorial', left: true, run: guarded(() => complete({})) };
+  const next = await openDialog({
+    title: 'Welcome to Screen Time',
+    body: `<p>Screen Time tracks the apps you use and shows your history in this dashboard.</p>
+      <h4>Explore your time</h4>
+      <p>Pick a date range and click an app to see when you used it. For website history, use <b>Set up browser extension</b> in the Screen Time tray menu.</p>
+      <h4>Keep counting calls in the background</h4>
+      <p>If you switch from a Discord call to a game, the game counts as foreground time and the call counts as background voice. Use <b>Combine usage</b> in Apps to add both to app totals.</p>
+      <h4>Pause or reopen the dashboard</h4>
+      <p>Use the pause button above or right-click the clock icon by the Windows taskbar clock. Click that icon to open the dashboard again.</p>`,
+    actions: [skip, { label: 'Choose settings', value: 'settings', primary: true }],
+  });
+  if (next !== 'settings') return;
+  await openDialog({
+    title: 'Choose what Screen Time tracks',
+    body: trackingSettings(st),
+    actions: [skip, { label: 'Save and finish', primary: true, run: guarded(() => complete({
+      ...Object.fromEntries(trackingToggles.map(([id, key]) => [key, $(id).checked])),
+      combineBackgroundUsage: $('sUsage').value === 'combine',
+      idleMinutes: +$('sIdle').value,
+    })) }],
+  });
+  loadNow();
+  load();
+}
+
 async function openSettings() {
   let st;
   try { st = await api.get('/api/settings'); } catch (e) { return alertBox('Something went wrong', e.message); }
-  const opt = m => `<option value="${m}"${m === st.idleMinutes ? ' selected' : ''}>${m} minute${m === 1 ? '' : 's'}</option>`;
   const shown = openDialog({
     title: 'Settings',
-    body: `
-      <label class="setting"><input type="checkbox" id="sOpen"${st.trackOpen ? ' checked' : ''}>
-        <span><b>Track open time</b><small>Next to how long you use an app or website, also record how long it's open: an app with any window open, a website with any tab open. Turn this off to only track usage.</small></span></label>
-      <label class="setting"><input type="checkbox" id="sMedia"${st.countMedia ? ' checked' : ''}>
-        <span><b>Keep counting while the app plays sound</b><small>Watching a video or sitting on a call without touching the mouse still counts as usage.</small></span></label>
-      <label class="setting"><input type="checkbox" id="sMacro"${st.ignoreMacros ? ' checked' : ''}>
-        <span><b>Don't count autoclickers and macros</b><small>Clicks and key presses sent by a program (an autoclicker, TinyTask, a macro) don't keep you “active”, so AFK grinding doesn't count as usage. Only your own mouse and keyboard do. Remote-control apps (AnyDesk, Steam Input) send input the same way, so turn this off if you control this PC that way.</small></span></label>
-      <label class="setting"><input type="checkbox" id="sAuto"${st.autoStart ? ' checked' : ''}>
-        <span><b>Start with Windows</b><small>Start tracking automatically when you sign in.</small></span></label>
-      <label for="sIdle">Idle timeout</label>
-      <select id="sIdle">${[1, 2, 3, 5, 10, 15, 30].map(opt).join('')}</select>
-      <p style="margin-top:6px;font-size:12.5px">After this long without mouse or keyboard input you count as away, and that time isn't counted as usage.</p>
+    body: `${trackingSettings(st)}
       <label>Browser trackers</label>
       <p style="font-size:12.5px;margin:0 0 8px">Group your browsers and profiles (e.g. Work, Personal) and choose what counts toward “All Time”.</p>
       <button type="button" class="btn" id="sTrackers">Manage browser trackers…</button>
@@ -1437,16 +1577,17 @@ async function openSettings() {
       <p class="upd-status" id="sUpdText"></p>
       <div class="inline"><button type="button" class="btn" id="sCheck">Check for updates now</button><button type="button" class="btn" id="sUnskip" hidden></button></div>
       <p class="dlg-error" id="sErr" hidden></p>`,
-    actions: [{ label: 'Done', primary: true }],
+    actions: [{ label: 'Show tutorial', value: 'tutorial', left: true }, { label: 'Done', primary: true }],
   });
   const save = async body => {
-    try { await api.post('/api/settings', body); $('sErr').hidden = true; }
-    catch (e) { $('sErr').hidden = false; $('sErr').className = 'warnline dlg-error'; $('sErr').textContent = e.message; }
+    try { st = await api.post('/api/settings', body); if ($('sErr')) $('sErr').hidden = true; }
+    catch (e) {
+      if (!$('sErr')) return;
+      $('sErr').hidden = false; $('sErr').className = 'warnline dlg-error'; $('sErr').textContent = e.message;
+    }
   };
-  $('sOpen').onchange = e => save({ trackOpen: e.target.checked });
-  $('sMedia').onchange = e => save({ countMedia: e.target.checked });
-  $('sMacro').onchange = e => save({ ignoreMacros: e.target.checked });
-  $('sAuto').onchange = e => save({ autoStart: e.target.checked });
+  for (const [id, key] of trackingToggles) $(id).onchange = e => save({ [key]: e.target.checked });
+  $('sUsage').onchange = e => save({ combineBackgroundUsage: e.target.value === 'combine' });
   $('sIdle').onchange = e => save({ idleMinutes: +e.target.value });
   $('sUpdCheck').onchange = e => { $('sUpdHours').disabled = !e.target.checked; save({ updateCheck: e.target.checked }); };
   $('sUpdHours').onchange = e => save({ updateHours: +e.target.value });
@@ -1469,7 +1610,7 @@ async function openSettings() {
     if ($('sCheck')) $('sCheck').disabled = false;
   };
   $('sUnskip').onclick = async () => showUpd(await updateAction('unskip'));
-  await shown;
+  if (await shown === 'tutorial') await showWelcome(st);
   loadNow();
   load();
 }
@@ -1629,6 +1770,18 @@ $('siteSearch').addEventListener('input', () => state.data && renderList('sites'
 $('showHidden').onchange = () => { state.showHidden = $('showHidden').checked; ls.set('st.hidden', state.showHidden ? '1' : '0'); load(); };
 $('addLimit').onclick = () => editLimit(null, 0, '');
 $('importBtn').onclick = openImport;
+$('appsManage').onclick = () => manageApps();
+$('usageMode').onclick = async () => {
+  $('usageMode').disabled = true;
+  try {
+    await api.post('/api/settings', { combineBackgroundUsage: !state.data.combineBackgroundUsage });
+    await load();
+  } catch (e) {
+    alertBox('Couldn’t switch usage view', e.message);
+  } finally {
+    $('usageMode').disabled = false;
+  }
+};
 new ResizeObserver(() => state.data && !state.table && renderChart()).observe($('chart'));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadNow(); load(true); } });
 
@@ -1650,6 +1803,9 @@ setInterval(() => { if (!document.hidden && state.to >= todayInt() && !$('dlg').
 
 loadNow().then(() => setPreset(state.preset));
 loadSuggest();
+api.get('/api/settings').then(st => {
+  if (st.needsWelcome && !$('dlg').open) return showWelcome(st);
+}).catch(() => {});
 </script>
 </body>
 </html>

@@ -24,6 +24,7 @@ internal sealed class Settings
         _tracker.IdleTimeoutMs = (int.TryParse(db.GetMeta("idle_minutes"), out int m) && m > 0 ? m : 5) * 60_000;
         _tracker.CountMedia = db.GetMeta("count_media") != "0";
         _tracker.TrackOpenTime = db.GetMeta("track_open") != "0";
+        _tracker.TrackBackgroundVoice = db.GetMeta("track_background_voice") != "0";
         if (db.GetMeta("ignore_macros") != "0") IgnoreMacros = true;
     }
 
@@ -51,6 +52,22 @@ internal sealed class Settings
         get => _tracker.TrackOpenTime;
         set { _tracker.TrackOpenTime = value; _db.SetMeta("track_open", value ? "1" : "0"); Changed?.Invoke(); }
     }
+
+    public bool TrackBackgroundVoice
+    {
+        get => _tracker.TrackBackgroundVoice;
+        set { _db.SetMeta("track_background_voice", value ? "1" : "0"); _tracker.TrackBackgroundVoice = value; Changed?.Invoke(); }
+    }
+
+    public bool CombineBackgroundUsage
+    {
+        get => _db.GetMeta("combine_background_usage") == "1";
+        set => _db.SetMeta("combine_background_usage", value ? "1" : "0");
+    }
+
+    public bool NeedsWelcome => _db.GetMeta("welcome") == "pending";
+
+    public void CompleteWelcome() => _db.SetMeta("welcome", "done");
 
     /// <summary>Autoclickers and macros (TinyTask etc.) don't keep you "active"; only your own input does.</summary>
     public bool IgnoreMacros

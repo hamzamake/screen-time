@@ -152,7 +152,13 @@ internal sealed class TrayApp : ApplicationContext
 
         // First run: register for autostart (unless the installer already asked the user). Later runs: keep the
         // registered path current if the exe moved.
-        if (_db.GetMeta("autostart_init") == null) { if (!installedBySetup) Settings.SetAutoStart(true); _db.SetMeta("autostart_init", "1"); }
+        bool firstRun = _db.GetMeta("autostart_init") == null;
+        if (firstRun)
+        {
+            if (!installedBySetup) Settings.SetAutoStart(true);
+            _db.SetMeta("welcome", "pending");
+            _db.SetMeta("autostart_init", "1");
+        }
         else if (Settings.IsAutoStartRegistered()) Settings.SetAutoStart(true);
 
         // A pause survives restarts (e.g. "until I resume").
@@ -172,7 +178,11 @@ internal sealed class TrayApp : ApplicationContext
             PausedUntil = () => _tracker.Paused ? _pausedUntil : null,
             SetPause = until => ui?.Post(_ => { if (until == null) Resume(); else Pause(until.Value); }, null),
         };
-        try { _server.Start(); }
+        try
+        {
+            _server.Start();
+            if (firstRun) Program.OpenDashboard();
+        }
         catch (Exception ex)
         {
             _tray.ShowBalloonTip(8000, "Screen Time", $"Dashboard port {Program.Port} is busy ({ex.Message}). Tracking still works.", ToolTipIcon.Warning);

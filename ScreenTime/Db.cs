@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace ScreenTime;
 
-internal enum Bucket : byte { App, Site, AppOpen, SiteOpen, Browser, BrowserSite }
+internal enum Bucket : byte { App, Site, AppOpen, SiteOpen, Browser, BrowserSite, AppBackground }
 
 /// <summary>
 /// One aggregation bucket for one local hour of one local day: usage or open time of an app or a site,
@@ -18,8 +18,8 @@ internal readonly record struct LimitStatus(string Kind, int Target, string Name
 /// <summary>
 /// Storage. Usage is kept as per-hour totals (milliseconds) per app and per website, so the
 /// database stays tiny forever (a year of heavy use is a few MB) while still supporting
-/// hourly charts for any day. Nothing is ever deleted: renames, merges and hiding are just
-/// labels on top of the raw data and can always be undone.
+/// hourly charts for any day. Renames, merges and hiding are just
+/// labels on top of the raw data and can always be undone; only <see cref="DeleteApp"/> erases data.
 ///
 /// App identity: an app is identified by its install location with version numbers taken out
 /// (see <see cref="AppKey"/>), not by its exe name. So two different programs that both happen
@@ -28,11 +28,12 @@ internal readonly record struct LimitStatus(string Kind, int Target, string Name
 /// </summary>
 internal sealed partial class Db : IDisposable
 {
-    private const int SchemaVersion = 4;
+    private const int SchemaVersion = 5;
 
     private readonly object _lock = new();
     private readonly SqliteDb _s;
-    private readonly Stmt _upApp, _upSite, _upAppOpen, _upSiteOpen, _insApp, _insSite, _setIcon, _setPath;
+    private readonly Stmt _upApp, _upSite, _upAppOpen, _upSiteOpen, _upAppBackground, _insApp, _insSite, _setIcon, _setPath;
+    private const string CombinedAppUsage = "(SELECT day,hour,app_id,ms FROM app_usage UNION ALL SELECT day,hour,app_id,ms FROM app_background)";
 
     private sealed class Item
     {
@@ -58,6 +59,7 @@ internal sealed partial class Db : IDisposable
         _upApp = _s.Prepare("INSERT INTO app_usage(day,hour,app_id,ms) VALUES(?1,?2,?3,?4) ON CONFLICT(day,hour,app_id) DO UPDATE SET ms = ms + excluded.ms");
         _upSite = _s.Prepare("INSERT INTO site_usage(day,hour,site_id,ms) VALUES(?1,?2,?3,?4) ON CONFLICT(day,hour,site_id) DO UPDATE SET ms = ms + excluded.ms");
         _upAppOpen = _s.Prepare("INSERT INTO app_open(day,hour,app_id,ms) VALUES(?1,?2,?3,?4) ON CONFLICT(day,hour,app_id) DO UPDATE SET ms = ms + excluded.ms");
+        _upAppBackground = _s.Prepare("INSERT INTO app_background(day,hour,app_id,ms) VALUES(?1,?2,?3,?4) ON CONFLICT(day,hour,app_id) DO UPDATE SET ms = ms + excluded.ms");
         _upSiteOpen = _s.Prepare("INSERT INTO site_open(day,hour,site_id,ms) VALUES(?1,?2,?3,?4) ON CONFLICT(day,hour,site_id) DO UPDATE SET ms = ms + excluded.ms");
         _insApp = _s.Prepare("INSERT INTO apps(key,exe,name,path) VALUES(?1,?2,?3,?4)");
         _insSite = _s.Prepare("INSERT INTO sites(domain,icon) VALUES(?1,?2)");
@@ -95,12 +97,17 @@ internal sealed partial class Db : IDisposable
         using (var q = _s.Prepare("PRAGMA user_version")) { q.Step(); version = q.Long(0); }
         if (version >= SchemaVersion) return;
         if (version < 2) MigrateTo2();
-        // v3: open time (how long apps / sites were open, next to how long they were used)
-        _s.Exec("CREATE TABLE IF NOT EXISTS app_open(day INTEGER NOT NULL, hour INTEGER NOT NULL, app_id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(day, hour, app_id)) WITHOUT ROWID");
-        _s.Exec("CREATE TABLE IF NOT EXISTS site_open(day INTEGER NOT NULL, hour INTEGER NOT NULL, site_id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(day, hour, site_id)) WITHOUT ROWID");
-        _s.Exec("PRAGMA user_version=3");
+        if (version < 3)
+        {
+            // v3: time an app window or website tab is open.
+            _s.Exec("CREATE TABLE IF NOT EXISTS app_open(day INTEGER NOT NULL, hour INTEGER NOT NULL, app_id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(day, hour, app_id)) WITHOUT ROWID");
+            _s.Exec("CREATE TABLE IF NOT EXISTS site_open(day INTEGER NOT NULL, hour INTEGER NOT NULL, site_id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(day, hour, site_id)) WITHOUT ROWID");
+            _s.Exec("PRAGMA user_version=3");
+        }
         // v4: browser installations/profiles and tracker groups (see DbTrackers.cs)
         if (version < 4) MigrateTo4();
+        _s.Exec("CREATE TABLE IF NOT EXISTS app_background(day INTEGER NOT NULL, hour INTEGER NOT NULL, app_id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(day, hour, app_id)) WITHOUT ROWID");
+        _s.Exec("PRAGMA user_version=5");
     }
 
     private void MigrateTo2()
@@ -321,32 +328,47 @@ internal sealed partial class Db : IDisposable
         $" AND {col} IN ({string.Join(",", Group(items, Canonical(items, id)))})";
 
     /// <summary>Usage (and open time) per displayed item, merged groups folded together, most used first.</summary>
-    private List<(Item Item, long Ms, long OpenMs)> Folded(bool site, int from, int to, bool showHidden, bool withOpen = false)
+    private List<(Item Item, long Ms, long OpenMs, long BackgroundMs)> Folded(bool site, int from, int to,
+        bool showHidden, bool withOpen = false, bool withBackground = false, bool combine = false)
     {
         var items = site ? _sites : _apps;
-        var sums = new Dictionary<int, (long Use, long Open)>();
-        void Sum(string table, string col, bool open)
+        var sums = new Dictionary<int, (long Use, long Open, long Background)>();
+        void Sum(string table, Bucket kind)
         {
+            string col = site ? "site_id" : "app_id";
             using var q = _s.Prepare($"SELECT {col}, SUM(ms) FROM {table} WHERE day BETWEEN ?1 AND ?2 GROUP BY {col}");
             q.Bind(1, from).Bind(2, to);
             while (q.Step())
             {
                 int c = Canonical(items, (int)q.Long(0));
                 sums.TryGetValue(c, out var v);
-                sums[c] = open ? (v.Use, v.Open + q.Long(1)) : (v.Use + q.Long(1), v.Open);
+                long ms = q.Long(1);
+                sums[c] = kind switch
+                {
+                    Bucket.AppOpen => (v.Use, v.Open + ms, v.Background),
+                    Bucket.AppBackground => (v.Use, v.Open, v.Background + ms),
+                    _ => (v.Use + ms, v.Open, v.Background),
+                };
             }
         }
-        Sum(site ? "site_usage" : "app_usage", site ? "site_id" : "app_id", false);
-        if (withOpen) Sum(site ? "site_open" : "app_open", site ? "site_id" : "app_id", true);
+        Sum(site ? "site_usage" : "app_usage", Bucket.App);
+        if (withOpen) Sum(site ? "site_open" : "app_open", Bucket.AppOpen);
+        if (withBackground) Sum("app_background", Bucket.AppBackground);
 
-        var list = new List<(Item, long, long)>(sums.Count);
+        var list = new List<(Item Item, long Ms, long OpenMs, long BackgroundMs)>(sums.Count);
         foreach (var (id, v) in sums)
         {
             if (!items.TryGetValue(id, out var it)) it = new Item { Id = id, Name = "?", Key = "?" };
             if (it.Hidden && !showHidden) continue;
-            list.Add((it, v.Use, v.Open));
+            list.Add((it, v.Use + (combine ? v.Background : 0), v.Open, v.Background));
         }
-        list.Sort((a, b) => a.Item2 != b.Item2 ? b.Item2.CompareTo(a.Item2) : b.Item3.CompareTo(a.Item3));
+        list.Sort((a, b) =>
+        {
+            int usage = b.Ms.CompareTo(a.Ms);
+            if (usage != 0) return usage;
+            int background = b.BackgroundMs.CompareTo(a.BackgroundMs);
+            return background != 0 ? background : b.OpenMs.CompareTo(a.OpenMs);
+        });
         return list;
     }
 
@@ -381,6 +403,7 @@ internal sealed partial class Db : IDisposable
                     var stmt = k.Kind switch
                     {
                         Bucket.App => _upApp, Bucket.Site => _upSite, Bucket.AppOpen => _upAppOpen, Bucket.SiteOpen => _upSiteOpen,
+                        Bucket.AppBackground => _upAppBackground,
                         _ => TrackerStatement(k.Kind),
                     };
                     stmt.Bind(1, k.Day).Bind(2, k.Hour).Bind(3, k.Id).Bind(4, ms);
@@ -470,34 +493,31 @@ internal sealed partial class Db : IDisposable
 
     public int FirstDay()
     {
-        lock (_lock)
-        {
-            using var q = _s.Prepare("SELECT MIN(day) FROM app_usage");
-            return q.Step() && q.Text(0) != null ? (int)q.Long(0) : DayOf(DateTime.Now);
-        }
+        lock (_lock) return FirstDayLocked();
     }
 
     /// <summary>Writes the dashboard summary for [from, to] (yyyymmdd, inclusive) as JSON.</summary>
     public void WriteSummary(Utf8JsonWriter w, int from, int to, int appFilter, int siteFilter, bool showHidden,
-                             bool withOpen, Func<string, bool> isBrowser)
+                             bool withOpen, bool trackVoice, bool combine, Func<string, bool> isBrowser)
     {
         lock (_lock)
         {
             string hiddenApps = showHidden ? "" : NotHidden(_apps, "app_id");
+            string appTable = combine ? CombinedAppUsage : "app_usage";
             int span = (int)(DateOf(to) - DateOf(from)).TotalDays + 1;
 
             w.WriteStartObject();
             w.WriteNumber("from", from);
             w.WriteNumber("to", to);
 
-            using (var q = _s.Prepare("SELECT COALESCE(SUM(ms),0), COUNT(DISTINCT day) FROM app_usage WHERE day BETWEEN ?1 AND ?2" + hiddenApps))
+            using (var q = _s.Prepare($"SELECT COALESCE(SUM(ms),0), COUNT(DISTINCT day) FROM {appTable} WHERE day BETWEEN ?1 AND ?2" + hiddenApps))
             {
                 q.Bind(1, from).Bind(2, to);
                 q.Step();
                 w.WriteNumber("total", q.Long(0));
                 w.WriteNumber("activeDays", q.Long(1));
             }
-            using (var q = _s.Prepare("SELECT COALESCE(SUM(ms),0) FROM app_usage WHERE day BETWEEN ?1 AND ?2" + hiddenApps))
+            using (var q = _s.Prepare($"SELECT COALESCE(SUM(ms),0) FROM {appTable} WHERE day BETWEEN ?1 AND ?2" + hiddenApps))
             {
                 q.Bind(1, DayOf(DateOf(from).AddDays(-span))).Bind(2, DayOf(DateOf(from).AddDays(-1)));
                 q.Step();
@@ -507,11 +527,15 @@ internal sealed partial class Db : IDisposable
             int hiddenCount = _apps.Values.Count(a => a.Hidden && a.MergedInto == 0) + _sites.Values.Count(s => s.Hidden && s.MergedInto == 0);
             w.WriteNumber("hiddenCount", hiddenCount);
             w.WriteBoolean("trackOpen", withOpen);
+            w.WriteBoolean("trackBackgroundVoice", trackVoice);
+            w.WriteBoolean("combineBackgroundUsage", combine);
 
-            WriteItems(w, "apps", false, Folded(false, from, to, showHidden, withOpen), isBrowser);
+            var apps = Folded(false, from, to, showHidden, withOpen, withBackground: true, combine: combine);
+            w.WriteNumber("backgroundMs", apps.Sum(a => a.BackgroundMs));
+            WriteItems(w, "apps", false, apps, isBrowser);
             WriteItems(w, "sites", true, Folded(true, from, to, showHidden, withOpen), isBrowser);
 
-            string table = siteFilter >= 0 ? "site_usage" : "app_usage";
+            string table = siteFilter >= 0 ? "site_usage" : appTable;
             string clause = siteFilter >= 0 ? InGroup(_sites, "site_id", siteFilter)
                           : appFilter >= 0 ? InGroup(_apps, "app_id", appFilter)
                           : hiddenApps;
@@ -581,7 +605,7 @@ internal sealed partial class Db : IDisposable
         }
     }
 
-    private void WriteItems(Utf8JsonWriter w, string name, bool site, List<(Item Item, long Ms, long OpenMs)> list, Func<string, bool> isBrowser)
+    private void WriteItems(Utf8JsonWriter w, string name, bool site, List<(Item Item, long Ms, long OpenMs, long BackgroundMs)> list, Func<string, bool> isBrowser)
     {
         var items = site ? _sites : _apps;
         var dupNames = new HashSet<string>(list.GroupBy(x => x.Item.Display, StringComparer.OrdinalIgnoreCase)
@@ -596,12 +620,13 @@ internal sealed partial class Db : IDisposable
         }
 
         w.WriteStartArray(name);
-        foreach (var (it, ms, openMs) in list)
+        foreach (var (it, ms, openMs, backgroundMs) in list)
         {
             w.WriteStartObject();
             w.WriteNumber("id", it.Id);
             w.WriteNumber("ms", ms);
             if (openMs > 0) w.WriteNumber("openMs", openMs);
+            if (backgroundMs > 0) w.WriteNumber("backgroundMs", backgroundMs);
             if (site)
             {
                 w.WriteString("domain", it.Display);
@@ -637,7 +662,7 @@ internal sealed partial class Db : IDisposable
 
     private int FirstDayLocked()
     {
-        using var q = _s.Prepare("SELECT MIN(day) FROM app_usage");
+        using var q = _s.Prepare("SELECT MIN(day) FROM (SELECT MIN(day) AS day FROM app_usage UNION ALL SELECT MIN(day) FROM app_background)");
         return q.Step() && q.Text(0) != null ? (int)q.Long(0) : DayOf(DateTime.Now);
     }
 
@@ -717,6 +742,35 @@ internal sealed partial class Db : IDisposable
                     return null;
             }
             return "Unknown action";
+        }
+    }
+
+    /// <summary>
+    /// Permanently deletes an app as shown (with everything merged into it): its usage, open time, limit and the
+    /// app itself. Returns the deleted ids, or null if there's no such app. Callers clear their own caches
+    /// (<see cref="Tracker.DeleteApp"/>). If the app runs again it comes back as a new app.
+    /// </summary>
+    public int[] DeleteApp(int id)
+    {
+        lock (_lock)
+        {
+            if (!_apps.ContainsKey(id)) return null;
+            var ids = Group(_apps, Canonical(_apps, id));
+            string list = string.Join(",", ids);
+            _s.Exec("BEGIN");
+            try
+            {
+                _s.Exec($"DELETE FROM app_usage WHERE app_id IN ({list})");
+                _s.Exec($"DELETE FROM app_open WHERE app_id IN ({list})");
+                _s.Exec($"DELETE FROM app_background WHERE app_id IN ({list})");
+                _s.Exec($"DELETE FROM limits WHERE kind='app' AND target IN ({list})");
+                _s.Exec($"DELETE FROM apps WHERE id IN ({list})");
+                _s.Exec("COMMIT");
+            }
+            catch { try { _s.Exec("ROLLBACK"); } catch { } throw; }
+            foreach (int i in ids)
+                if (_apps.Remove(i, out var a)) _appsByKey.Remove(a.Key);
+            return ids.ToArray();
         }
     }
 
@@ -840,6 +894,13 @@ internal sealed partial class Db : IDisposable
                     _sites.TryGetValue(Canonical(_sites, (int)q.Long(2)), out var s);
                     Row(sb, q.Long(0), q.Long(1), "website open", s?.Display, raw?.Name, q.Long(3));
                 }
+            using (var q = _s.Prepare("SELECT day, hour, app_id, ms FROM app_background ORDER BY day, hour"))
+                while (q.Step())
+                {
+                    _apps.TryGetValue((int)q.Long(2), out var raw);
+                    _apps.TryGetValue(Canonical(_apps, (int)q.Long(2)), out var a);
+                    Row(sb, q.Long(0), q.Long(1), "app background voice", a?.Display, raw?.Path ?? raw?.Exe, q.Long(3));
+                }
         }
         return sb.ToString();
 
@@ -883,7 +944,7 @@ internal sealed partial class Db : IDisposable
     {
         lock (_lock)
         {
-            _upApp.Dispose(); _upSite.Dispose(); _upAppOpen.Dispose(); _upSiteOpen.Dispose(); _upBrowser?.Dispose(); _upBrowserSite?.Dispose(); _insApp.Dispose(); _insSite.Dispose(); _setIcon.Dispose(); _setPath.Dispose();
+            _upApp.Dispose(); _upSite.Dispose(); _upAppOpen.Dispose(); _upSiteOpen.Dispose(); _upAppBackground.Dispose(); _upBrowser?.Dispose(); _upBrowserSite?.Dispose(); _insApp.Dispose(); _insSite.Dispose(); _setIcon.Dispose(); _setPath.Dispose();
             try { _s.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { }
             _s.Dispose();
         }

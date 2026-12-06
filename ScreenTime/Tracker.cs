@@ -18,6 +18,9 @@ namespace ScreenTime;
 /// running browser (the extension reports all open tabs). Open time ignores idle: an app you left
 /// open while away is still open. It never counts while paused, locked or asleep.
 ///
+/// Background voice time is tracked separately while an app has an active voice stream and
+/// another window is in front. It continues through keyboard/mouse idle, like a call can.
+///
 /// Browser trackers: each browser installation/profile reports through its own extension install
 /// (with whether its window has focus). While a browser is in front, each second goes to exactly one
 /// of them: the focused profile of that browser. That's what makes per-browser and per-group totals
@@ -34,6 +37,7 @@ internal sealed class Tracker
     private const long BrowserStaleMs = 150_000;   // extension heartbeats every 30s
     private const long MediaGraceMs = 30_000;      // quiet scenes in a video don't count as "stopped playing"
     private const long OpenSampleMs = 5000;        // open time is sampled every 5 s (cheap, and plenty precise)
+    private const long VoiceSampleMs = 3000;
 
     private readonly object _sync = new();
     private readonly Db _db;
@@ -62,6 +66,11 @@ internal sealed class Tracker
     private long _lastOpenSample;
     private readonly List<(Bucket Kind, int Id, int Sub)> _front = new();   // what the last tick counted usage for
     private int[] _openApps = [], _openSites = [];                         // what the last open-time sample saw
+    private readonly HashSet<string> _voiceCapture = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _voicePlayback = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _previousVoicePlayback = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<int> _voiceApps = new();
+    private long _lastVoiceSample = -VoiceSampleMs;
 
     private IntPtr _hwnd;
     private uint _pid;
@@ -78,6 +87,19 @@ internal sealed class Tracker
     public volatile bool Paused;
     public volatile bool Locked;
     public volatile bool TrackOpenTime = true;
+    private bool _trackBackgroundVoice;
+    public bool TrackBackgroundVoice
+    {
+        get { lock (_sync) return _trackBackgroundVoice; }
+        set
+        {
+            lock (_sync)
+            {
+                _trackBackgroundVoice = value;
+                ResetVoiceSample();
+            }
+        }
+    }
     public volatile bool IgnoreMacros;   // only input that comes from you counts (see InputWatch)
     private bool _macro;                  // a program is sending input while you're not
 
@@ -116,6 +138,7 @@ internal sealed class Tracker
             if (Paused || Locked)
             {
                 _pending.Clear();
+                ResetVoiceSample();
             }
             else
             {
@@ -134,15 +157,25 @@ internal sealed class Tracker
                     media = now - _lastSoundAt < MediaGraceMs;
                 }
 
-                if (idle >= (uint)IdleTimeoutMs && !media)
+                bool active = idle < (uint)IdleTimeoutMs || media;
+                if (active || _trackBackgroundVoice)
+                {
+                    IntPtr hwnd = ForegroundWindow();
+                    if (hwnd == IntPtr.Zero) { _hwnd = IntPtr.Zero; _appId = -1; _exe = null; _appName = null; }
+                    else Resolve(hwnd);
+                }
+                if (_trackBackgroundVoice)
+                {
+                    if (delta == 0) ResetVoiceSample();
+                    CountBackgroundVoice(now, delta);
+                }
+
+                if (!active)
                 {
                     _pending.Clear();   // user is away: discard everything since their last input
                 }
                 else
                 {
-                    IntPtr hwnd = ForegroundWindow();
-                    if (hwnd == IntPtr.Zero) _appId = -1;
-                    else Resolve(hwnd);
                     _activeBrowserId = -1;
                     _front.Clear();
 
@@ -181,6 +214,36 @@ internal sealed class Tracker
             if (now - _lastFlush >= FlushMs) { FlushLocked(); return true; }
         }
         return false;
+    }
+
+    private void ResetVoiceSample()
+    {
+        _lastVoiceSample = -VoiceSampleMs;
+        _previousVoicePlayback.Clear();
+        _voiceApps.Clear();
+    }
+
+    private void CountBackgroundVoice(long now, long delta)
+    {
+        if (now - _lastVoiceSample >= VoiceSampleMs)
+        {
+            _lastVoiceSample = now;
+            Audio.FindVoiceApps(Native.ProcessPath, _voiceCapture, _voicePlayback);
+            // Require two consecutive playback samples to filter short notification sounds.
+            _previousVoicePlayback.IntersectWith(_voicePlayback);
+            _voiceCapture.UnionWith(_previousVoicePlayback);
+            _previousVoicePlayback.Clear();
+            _previousVoicePlayback.UnionWith(_voicePlayback);
+            _voiceApps.Clear();
+            foreach (string path in _voiceCapture)
+                _voiceApps.Add(_db.AppId(Path.GetFileName(path), path));
+        }
+
+        if (delta == 0 || _voiceApps.Count == 0) return;
+        var time = DateTime.Now;
+        int day = Db.DayOf(time);
+        foreach (int id in _voiceApps)
+            if (id != _appId) Add(_committed, new Key(day, time.Hour, Bucket.AppBackground, id), delta);
     }
 
     private void Resolve(IntPtr hwnd)
@@ -320,6 +383,27 @@ internal sealed class Tracker
         catch
         {
             // Disk busy/full: keep the data in memory and try again next minute.
+        }
+    }
+
+    /// <summary>
+    /// Deletes an app for good (see <see cref="Db.DeleteApp"/>), along with any of its time still in memory, so
+    /// nothing gets written back for it. Returns an error message or null.
+    /// </summary>
+    public string DeleteApp(int id)
+    {
+        lock (_sync)
+        {
+            FlushLocked();
+            var ids = _db.DeleteApp(id);
+            if (ids == null) return "Unknown item";
+            foreach (var d in new[] { _pending, _committed })
+                foreach (var k in d.Keys.Where(k => k.Kind is Bucket.App or Bucket.AppOpen or Bucket.AppBackground && ids.Contains(k.Id)).ToList()) d.Remove(k);
+            ResetVoiceSample();
+            _pidApps.Clear();
+            _hwnd = IntPtr.Zero;   // look the window in front up again: it may have been the deleted app
+            _appId = -1;
+            return null;
         }
     }
 
@@ -499,7 +583,7 @@ internal sealed class Tracker
     /// <summary>The browser (profile) currently in front, or -1.</summary>
     public int ActiveBrowserId { get { lock (_sync) return _activeBrowserId; } }
 
-    public readonly record struct Status(string State, string App, string Site, int ExtensionSecondsAgo);
+    public readonly record struct Status(string State, string App, string Site, int ExtensionSecondsAgo, bool BackgroundVoice = false);
 
     public Status Now()
     {
@@ -517,13 +601,14 @@ internal sealed class Tracker
 
             uint idle = unchecked((uint)Environment.TickCount - _lastInput);
             bool away = idle >= (uint)IdleTimeoutMs;
-            if (_macro && idle >= 30_000) return new Status("macro", null, null, extAgo);
-            if (away && !(CountMedia && now - _lastSoundAt < MediaGraceMs)) return new Status("idle", null, null, extAgo);
+            bool voice = _trackBackgroundVoice && now - _lastVoiceSample <= 2 * VoiceSampleMs && _voiceApps.Any(id => id != _appId);
+            if (_macro && idle >= 30_000) return new Status("macro", null, null, extAgo, voice);
+            if (away && !(CountMedia && now - _lastSoundAt < MediaGraceMs)) return new Status("idle", null, null, extAgo, voice);
 
             string site = FrontInstance(now) is { SiteId: >= 0 } front ? front.Domain : null;
             if (site == null && _exe != null && _browsers.TryGetValue(_exe, out var cur) && cur.SiteId >= 0 && now - cur.At < BrowserStaleMs)
                 site = cur.Domain;
-            return new Status(away ? "media" : "active", _appId >= 0 ? _appName : null, site, extAgo);
+            return new Status(away ? "media" : "active", _appId >= 0 ? _appName : null, site, extAgo, voice);
         }
     }
 }

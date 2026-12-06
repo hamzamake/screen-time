@@ -257,7 +257,9 @@ internal sealed class WebServer
         int app = Int(req.Query, "app", -1), site = Int(req.Query, "site", -1);
         bool hidden = Int(req.Query, "hidden", 0) == 1;
         _tracker.Flush();
-        return Json(w => _db.WriteSummary(w, from, to, app, site, hidden, _settings.TrackOpenTime, IsBrowser));
+        bool trackVoice = _settings.TrackBackgroundVoice;
+        bool combine = _settings.CombineBackgroundUsage;
+        return Json(w => _db.WriteSummary(w, from, to, app, site, hidden, _settings.TrackOpenTime, trackVoice, combine, IsBrowser));
     }
 
     private Response Now()
@@ -268,6 +270,7 @@ internal sealed class WebServer
         {
             w.WriteStartObject();
             w.WriteString("state", st.State);
+            w.WriteBoolean("backgroundVoice", st.BackgroundVoice);
             if (st.App != null) w.WriteString("app", st.App);
             if (st.Site != null) w.WriteString("site", st.Site);
             w.WriteNumber("extensionSecondsAgo", st.ExtensionSecondsAgo);
@@ -362,7 +365,7 @@ internal sealed class WebServer
             string action = r.GetProperty("action").GetString();
             string value = r.TryGetProperty("value", out var v) ? (v.ValueKind == JsonValueKind.Number ? v.GetRawText() : v.GetString()) : null;
             _tracker.Flush();
-            string err = _db.ItemAction(site, id, action, value);
+            string err = action == "delete" && !site ? _tracker.DeleteApp(id) : _db.ItemAction(site, id, action, value);
             return err == null ? new Response(204, "text/plain", []) : Text(400, err);
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
@@ -537,6 +540,9 @@ internal sealed class WebServer
     {
         w.WriteStartObject();
         w.WriteBoolean("trackOpen", _settings.TrackOpenTime);
+        w.WriteBoolean("trackBackgroundVoice", _settings.TrackBackgroundVoice);
+        w.WriteBoolean("combineBackgroundUsage", _settings.CombineBackgroundUsage);
+        w.WriteBoolean("needsWelcome", _settings.NeedsWelcome);
         w.WriteNumber("idleMinutes", _settings.IdleMinutes);
         w.WriteBoolean("countMedia", _settings.CountMedia);
         w.WriteBoolean("ignoreMacros", _settings.IgnoreMacros);
@@ -558,6 +564,8 @@ internal sealed class WebServer
             using var doc = JsonDocument.Parse(req.Body);
             var r = doc.RootElement;
             if (r.TryGetProperty("trackOpen", out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.TrackOpenTime = v.GetBoolean();
+            if (r.TryGetProperty("trackBackgroundVoice", out v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.TrackBackgroundVoice = v.GetBoolean();
+            if (r.TryGetProperty("combineBackgroundUsage", out v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.CombineBackgroundUsage = v.GetBoolean();
             if (r.TryGetProperty("countMedia", out v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.CountMedia = v.GetBoolean();
             if (r.TryGetProperty("ignoreMacros", out v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.IgnoreMacros = v.GetBoolean();
             if (r.TryGetProperty("autoStart", out v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.AutoStart = v.GetBoolean();
@@ -568,6 +576,7 @@ internal sealed class WebServer
             if (r.TryGetProperty("updatePrerelease", out v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.UpdatePrerelease = v.GetBoolean();
             if (r.TryGetProperty("updateNotify", out v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False) _settings.UpdateNotify = v.GetBoolean();
             if (r.TryGetProperty("idleMinutes", out v) && v.ValueKind == JsonValueKind.Number) _settings.IdleMinutes = v.GetInt32();
+            if (r.TryGetProperty("completeWelcome", out v) && v.ValueKind == JsonValueKind.True) _settings.CompleteWelcome();
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
         {

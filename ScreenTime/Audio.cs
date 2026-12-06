@@ -4,43 +4,56 @@ namespace ScreenTime;
 
 /// <summary>
 /// Asks Windows' audio session manager whether a given app is producing sound right now
-/// (e.g. a video or a call in the foreground app). Only used while the user is idle, and the
-/// tracker calls it at most every few seconds.
+/// (e.g. a video or a call in the foreground app), or has an active background voice stream.
 ///
 /// The session managers are looked up fresh every time on purpose: a cached manager's session
 /// list never shows sessions created after it (unless you register for COM notifications).
 /// </summary>
 internal static class Audio
 {
-    private static readonly List<IAudioSessionManager2> Managers = new();
+    private const int Render = 0;
+    private const int Capture = 1;
 
     /// <summary>True if any process named <paramref name="exe"/> has an audio session with audible output.</summary>
     public static bool IsPlaying(string exe, Func<uint, string> pathOf)
     {
         if (exe == null) return false;
-        try
+        return VisitActiveSessions(Render, (pid, session) =>
         {
-            LoadManagers();
-            foreach (var m in Managers)
-                if (HasSound(m, exe, pathOf)) return true;
-        }
-        catch { }
-        finally
-        {
-            foreach (var m in Managers) Marshal.ReleaseComObject(m);
-            Managers.Clear();
-        }
-        return false;
+            string path = pathOf(pid);
+            return path != null && Path.GetFileName(path).Equals(exe, StringComparison.OrdinalIgnoreCase)
+                && session is IAudioMeterInformation meter && meter.GetPeakValue(out float peak) == 0 && peak > 0.0005f;
+        });
     }
 
-    private static void LoadManagers()
+    // Capture can stay active during silence. For Discord, also look for a sustained
+    // playback stream so listening with the mic muted can count.
+    public static void FindVoiceApps(Func<uint, string> pathOf, HashSet<string> capture, HashSet<string> discordPlayback)
+    {
+        capture.Clear();
+        discordPlayback.Clear();
+        VisitActiveSessions(Capture, (pid, _) =>
+        {
+            if (pathOf(pid) is string path) capture.Add(path);
+            return false;
+        });
+        VisitActiveSessions(Render, (pid, _) =>
+        {
+            if (pathOf(pid) is string path && Path.GetFileName(path).ToLowerInvariant() is
+                "discord.exe" or "discordptb.exe" or "discordcanary.exe" or "discorddevelopment.exe")
+                discordPlayback.Add(path);
+            return false;
+        });
+    }
+
+    private static bool VisitActiveSessions(int flow, Func<uint, IAudioSessionControl2, bool> visit)
     {
         IMMDeviceEnumerator enumerator = null;
         IMMDeviceCollection devices = null;
         try
         {
             enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            if (enumerator.EnumAudioEndpoints(0 /* eRender */, 1 /* DEVICE_STATE_ACTIVE */, out devices) != 0) return;
+            if (enumerator.EnumAudioEndpoints(flow, 1 /* DEVICE_STATE_ACTIVE */, out devices) != 0) return false;
             devices.GetCount(out uint count);
             Guid iid = typeof(IAudioSessionManager2).GUID;
             for (uint i = 0; i < count; i++)
@@ -48,19 +61,26 @@ internal static class Audio
                 if (devices.Item(i, out IMMDevice device) != 0) continue;
                 try
                 {
-                    if (device.Activate(ref iid, 23 /* CLSCTX_ALL */, IntPtr.Zero, out object o) == 0) Managers.Add((IAudioSessionManager2)o);
+                    if (device.Activate(ref iid, 23 /* CLSCTX_ALL */, IntPtr.Zero, out object o) != 0) continue;
+                    try
+                    {
+                        if (VisitActiveSessions((IAudioSessionManager2)o, visit)) return true;
+                    }
+                    finally { Marshal.ReleaseComObject(o); }
                 }
                 finally { Marshal.ReleaseComObject(device); }
             }
         }
+        catch (COMException) { }
         finally
         {
             if (devices != null) Marshal.ReleaseComObject(devices);
             if (enumerator != null) Marshal.ReleaseComObject(enumerator);
         }
+        return false;
     }
 
-    private static bool HasSound(IAudioSessionManager2 manager, string exe, Func<uint, string> pathOf)
+    private static bool VisitActiveSessions(IAudioSessionManager2 manager, Func<uint, IAudioSessionControl2, bool> visit)
     {
         IAudioSessionEnumerator sessions = null;
         try
@@ -74,9 +94,7 @@ internal static class Audio
                 {
                     if (s.GetState(out int state) != 0 || state != 1 /* Active */) continue;
                     if (s.GetProcessId(out uint pid) != 0 || pid == 0) continue;
-                    string path = pathOf(pid);
-                    if (path == null || !Path.GetFileName(path).Equals(exe, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (s is IAudioMeterInformation meter && meter.GetPeakValue(out float peak) == 0 && peak > 0.0005f) return true;
+                    if (visit(pid, s)) return true;
                 }
                 finally { Marshal.ReleaseComObject(s); }
             }
