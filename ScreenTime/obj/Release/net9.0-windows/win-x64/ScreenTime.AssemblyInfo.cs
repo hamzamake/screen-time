@@ -12,11 +12,11 @@ using System.Reflection;
 
 [assembly: System.Reflection.AssemblyCompanyAttribute("ScreenTime")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
-[assembly: System.Reflection.AssemblyFileVersionAttribute("1.4.3.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.4.3")]
+[assembly: System.Reflection.AssemblyFileVersionAttribute("1.5.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.5.1+25dc643f2a133aa84cd8c868f9794aaafd1ec02d")]
 [assembly: System.Reflection.AssemblyProductAttribute("Screen Time")]
 [assembly: System.Reflection.AssemblyTitleAttribute("ScreenTime")]
-[assembly: System.Reflection.AssemblyVersionAttribute("1.4.3.0")]
+[assembly: System.Reflection.AssemblyVersionAttribute("1.5.1.0")]
 [assembly: System.Runtime.Versioning.TargetPlatformAttribute("Windows7.0")]
 [assembly: System.Runtime.Versioning.SupportedOSPlatformAttribute("Windows7.0")]
 
