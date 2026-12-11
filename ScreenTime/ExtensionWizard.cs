@@ -29,6 +29,7 @@ internal sealed class ExtensionWizard : Form
 
     private readonly List<BrowserInfo> _browsers;
     private readonly string _extensionFolder;
+    private bool _offerDiscordSetup;
     private BrowserInfo _browser;
     private Page _page;
     private bool _opened, _devModeOn, _skipConfirmed, _polling;
@@ -47,10 +48,15 @@ internal sealed class ExtensionWizard : Form
     private Label _status, _countdownHint, _trouble;
 
     /// <summary>Shows the wizard (or brings the open one to the front).</summary>
-    public static void ShowWizard()
+    public static void ShowWizard(bool offerDiscordSetup = false)
     {
-        if (_open != null && !_open.IsDisposed) { _open.Activate(); return; }
-        _open = new ExtensionWizard();
+        if (_open != null && !_open.IsDisposed)
+        {
+            _open._offerDiscordSetup |= offerDiscordSetup;
+            _open.Activate();
+            return;
+        }
+        _open = new ExtensionWizard(offerDiscordSetup);
         _open.FormClosed += (_, _) => _open = null;
         _open.Show();
         _open.Activate();
@@ -83,8 +89,9 @@ internal sealed class ExtensionWizard : Form
 
     private int S(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
 
-    public ExtensionWizard()
+    public ExtensionWizard(bool offerDiscordSetup = false)
     {
+        _offerDiscordSetup = offerDiscordSetup;
         _browsers = Browsers.Detect();
         _extensionFolder = Path.Combine(AppContext.BaseDirectory, "extension");
 
@@ -318,6 +325,7 @@ internal sealed class ExtensionWizard : Form
 
             case Page.Done:
                 _subtitle.Text = "All set";
+                if (_offerDiscordSetup) Para("Continue to check whether Discord tracking can be set up.", Ink2, gap: 10);
                 Para("✓  Website tracking is on.", SuccessText, 13f, bold: true, gap: 12);
                 Para($"Websites you visit in {name} will now show up in your Screen Time dashboard, next to your apps.", gap: 10);
                 Para("Use another browser too? Run this again any time: right-click the Screen Time icon in the taskbar tray → “Set up browser extension…”.", Ink2, gap: 18);
@@ -382,7 +390,12 @@ internal sealed class ExtensionWizard : Form
         if (IsDisposed) return;
         _back.Visible = _page is Page.Open or Page.DevMode or Page.Load or Page.Auto;
         _skip.Visible = _page != Page.Done;
-        _next.Text = _page switch { Page.Load or Page.Auto => "Finish", Page.Done => "Close", _ => "Next" };
+        _next.Text = _page switch
+        {
+            Page.Load or Page.Auto => "Finish",
+            Page.Done => _offerDiscordSetup ? "Continue" : "Close",
+            _ => "Next",
+        };
         bool connected = IsConnected(false);
 
         switch (_page)
@@ -449,6 +462,11 @@ internal sealed class ExtensionWizard : Form
     {
         if (e.CloseReason == CloseReason.UserClosing && !ConfirmSkip()) { e.Cancel = true; return; }
         _timer.Stop();
+        if (_offerDiscordSetup && e.CloseReason == CloseReason.UserClosing)
+        {
+            _offerDiscordSetup = false;
+            DiscordSetup.Offer(this);
+        }
         base.OnFormClosing(e);
     }
 

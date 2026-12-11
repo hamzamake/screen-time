@@ -78,7 +78,7 @@ internal sealed class Updater
     /// <summary>Once a minute: install a downloaded update when it's time, and check when a check is due.</summary>
     private void OnTimer()
     {
-        if (Volatile.Read(ref _busy) != 0) return;
+        if (Volatile.Read(ref _busy) != 0 || Status == State.Installing) return;
         if (Status == State.Ready && _settings.AutoUpdate && !Skipped && InstallTimeNow())
         {
             _ = InstallAsync();
@@ -102,6 +102,7 @@ internal sealed class Updater
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
         try
         {
+            if (Status == State.Installing) return;
             Set(State.Checking);
             var rel = await FetchLatest(_settings.UpdatePrerelease).ConfigureAwait(false);
             _settings.UpdateLastCheck = DateTime.Now;
@@ -126,6 +127,7 @@ internal sealed class Updater
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
         try
         {
+            if (Status == State.Installing) return;
             if (Latest == null)
             {
                 Set(State.Checking);

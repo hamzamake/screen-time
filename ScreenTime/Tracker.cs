@@ -31,7 +31,7 @@ namespace ScreenTime;
 /// Updates: before the app closes for an update it saves a "handoff" (what was in front, which tabs were
 /// open); the new version restores it on start and counts the few seconds the restart took.
 /// </summary>
-internal sealed class Tracker
+internal sealed partial class Tracker
 {
     public const int FlushMs = 60_000;
     private const long BrowserStaleMs = 150_000;   // extension heartbeats every 30s
@@ -164,6 +164,7 @@ internal sealed class Tracker
                     if (hwnd == IntPtr.Zero) { _hwnd = IntPtr.Zero; _appId = -1; _exe = null; _appName = null; }
                     else Resolve(hwnd);
                 }
+                CountDiscordVoice(now, delta);
                 if (_trackBackgroundVoice)
                 {
                     if (delta == 0) ResetVoiceSample();
@@ -195,6 +196,8 @@ internal sealed class Tracker
                         }
                         else if (_browsers.TryGetValue(_exe, out var b) && b.SiteId >= 0 && now - b.At < BrowserStaleMs)
                             _front.Add((Bucket.Site, b.SiteId, 0));   // extension older than 1.3
+                        if (_discordClients.TryGetValue(_pid, out var discord) && discord.AppId == _appId && discord.View != 0)
+                            _front.Add((Bucket.DiscordView, discord.View, 0));
                         AddFront(DateTime.Now, delta);
                     }
 
@@ -239,10 +242,13 @@ internal sealed class Tracker
                 _voiceApps.Add(_db.AppId(Path.GetFileName(path), path));
         }
 
-        if (delta == 0 || _voiceApps.Count == 0) return;
+        if (delta == 0) return;
         var time = DateTime.Now;
         int day = Db.DayOf(time);
         foreach (int id in _voiceApps)
+            if (id != _appId && !_discordClients.Values.Any(c => c.AppId == id))
+                Add(_committed, new Key(day, time.Hour, Bucket.AppBackground, id), delta);
+        foreach (int id in _discordClients.Values.Where(c => c.Voice != 0).Select(c => c.AppId).Distinct())
             if (id != _appId) Add(_committed, new Key(day, time.Hour, Bucket.AppBackground, id), delta);
     }
 
@@ -448,6 +454,7 @@ internal sealed class Tracker
                 w.WriteStartArray("front");
                 foreach (var (kind, id, sub) in _front)
                 {
+                    if (kind == Bucket.DiscordView) continue;   // wait for a fresh Discord snapshot after restart
                     w.WriteStartArray();
                     w.WriteNumberValue((int)kind); w.WriteNumberValue(id); w.WriteNumberValue(sub);
                     w.WriteEndArray();
@@ -601,7 +608,9 @@ internal sealed class Tracker
 
             uint idle = unchecked((uint)Environment.TickCount - _lastInput);
             bool away = idle >= (uint)IdleTimeoutMs;
-            bool voice = _trackBackgroundVoice && now - _lastVoiceSample <= 2 * VoiceSampleMs && _voiceApps.Any(id => id != _appId);
+            bool voice = _trackBackgroundVoice && now - _lastVoiceSample <= 2 * VoiceSampleMs
+                && (_discordClients.Values.Any(c => now - c.Seen < DiscordStaleMs && c.AppId != _appId && c.Voice != 0)
+                    || _voiceApps.Any(id => id != _appId && !_discordClients.Values.Any(c => c.AppId == id && now - c.Seen < DiscordStaleMs)));
             if (_macro && idle >= 30_000) return new Status("macro", null, null, extAgo, voice);
             if (away && !(CountMedia && now - _lastSoundAt < MediaGraceMs)) return new Status("idle", null, null, extAgo, voice);
 

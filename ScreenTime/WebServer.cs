@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -27,6 +28,7 @@ internal sealed class WebServer
 
     /// <summary>When tracking is paused until (DateTime.MaxValue: until resumed), or null when it isn't.</summary>
     public Func<DateTime?> PausedUntil { get; init; }
+    public Action OpenDiscordSetup { get; init; }
     /// <summary>Pauses until the given time (DateTime.MaxValue: until resumed), or resumes for null.</summary>
     public Action<DateTime?> SetPause { get; init; }
 
@@ -186,6 +188,7 @@ internal sealed class WebServer
         if (req.Method == "POST")
         {
             if (req.Path == "/api/tab") return PostTab(req);
+            if (req.Path == "/api/discord") return PostDiscord(req);
             if (req.Path == "/api/browser") return PostBrowser(req);   // the extension popup (or the dashboard)
             if (!FromDashboard(req)) return Text(403, "Forbidden");
             if (req.Path == "/api/trackers") return PostTrackers(req);
@@ -193,6 +196,13 @@ internal sealed class WebServer
             if (req.Path == "/api/limit") return PostLimit(req);
             if (req.Path == "/api/import") return PostImport(req);
             if (req.Path == "/api/settings") return PostSettings(req);
+            if (req.Path == "/api/discord/setup")
+            {
+                if (OpenDiscordSetup == null || !DiscordSetup.Available)
+                    return Text(503, "Discord setup files are missing. Reinstall Screen Time to restore them.");
+                OpenDiscordSetup();
+                return new Response(204, "text/plain", []);
+            }
             if (req.Path == "/api/pause") return PostPause(req);
             if (req.Path == "/api/update") return PostUpdate(req);
             return Text(404, "Not found");
@@ -219,9 +229,7 @@ internal sealed class WebServer
                 return Json(WriteSettings);
             case "/api/trackers":
             {
-                int today = Db.DayOf(DateTime.Now);
-                int from = Int(req.Query, "from", today), to = Int(req.Query, "to", today);
-                if (to < from) (from, to) = (to, from);
+                if (!TryDateRange(req.Query, out int from, out int to)) return Text(400, "Invalid date range");
                 _tracker.Flush();
                 return Json(w => _db.WriteTrackers(w, from, to, _tracker.ActiveBrowserId));
             }
@@ -249,17 +257,56 @@ internal sealed class WebServer
         return Text(404, "Not found");
     }
 
+    private static readonly JsonSerializerOptions DiscordJson = new(JsonSerializerDefaults.Web);
+
+    private Response PostDiscord(Request req)
+    {
+        // The plugin sends this from Electron's main process. Web pages cannot post this header.
+        if (req.Headers.ContainsKey("Origin") ||
+            !req.Headers.TryGetValue("X-ScreenTime-Discord", out var value) ||
+            !uint.TryParse(value, out uint pid))
+            return Text(403, "Forbidden");
+
+        string path = Native.ProcessPath(pid);
+        string exe = Path.GetFileName(path)?.ToLowerInvariant();
+        if (exe is not ("discord.exe" or "discordcanary.exe" or "discordptb.exe" or "discorddevelopment.exe" or "vesktop.exe"))
+            return Text(403, "Discord process not found");
+
+        try
+        {
+            using var doc = JsonDocument.Parse(req.Body);
+            var body = doc.RootElement;
+            if (body.TryGetProperty("snapshot", out var snapshotJson))
+            {
+                var snapshot = snapshotJson.Deserialize<DiscordSnapshot>(DiscordJson);
+                if (snapshot != null && !snapshot.IsValid) return Text(400, "Invalid snapshot");
+                _tracker.UpdateDiscord(pid, path, snapshot);
+            }
+            else if (body.TryGetProperty("message", out var messageJson))
+            {
+                var message = messageJson.Deserialize<DiscordMessage>(DiscordJson);
+                if (message?.IsValid != true) return Text(400, "Invalid message");
+                _tracker.CountDiscordMessage(message);
+            }
+            else return Text(400, "Missing Discord activity");
+            return new Response(204, "text/plain", []);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return Text(400, "Invalid Discord activity");
+        }
+    }
+
     private Response Summary(Request req)
     {
-        int today = Db.DayOf(DateTime.Now);
-        int from = Int(req.Query, "from", today), to = Int(req.Query, "to", today);
-        if (to < from) (from, to) = (to, from);
+        if (!TryDateRange(req.Query, out int from, out int to)) return Text(400, "Invalid date range");
         int app = Int(req.Query, "app", -1), site = Int(req.Query, "site", -1);
         bool hidden = Int(req.Query, "hidden", 0) == 1;
         _tracker.Flush();
         bool trackVoice = _settings.TrackBackgroundVoice;
         bool combine = _settings.CombineBackgroundUsage;
-        return Json(w => _db.WriteSummary(w, from, to, app, site, hidden, _settings.TrackOpenTime, trackVoice, combine, IsBrowser));
+        bool discordConnected = _tracker.DiscordConnected;
+        return Json(w => _db.WriteSummary(w, from, to, app, site, hidden, _settings.TrackOpenTime, trackVoice, combine, IsBrowser, discordConnected));
     }
 
     private Response Now()
@@ -746,6 +793,31 @@ internal sealed class WebServer
             return ms.ToArray();
         }
         catch { return []; }
+    }
+
+    private static bool TryDateRange(Dictionary<string, string> query, out int from, out int to)
+    {
+        DateTime today = DateTime.Today;
+        bool fromValid = TryDate("from", out from);
+        bool toValid = TryDate("to", out to);
+        if (to < from) (from, to) = (to, from);
+        return fromValid && toValid;
+
+        bool TryDate(string key, out int day)
+        {
+            if (!query.TryGetValue(key, out var value))
+            {
+                day = Db.DayOf(today);
+                return true;
+            }
+            if (DateTime.TryParseExact(value, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+            {
+                day = Db.DayOf(date);
+                return true;
+            }
+            day = 0;
+            return false;
+        }
     }
 
     private static int Int(Dictionary<string, string> q, string k, int def) =>

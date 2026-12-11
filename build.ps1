@@ -23,12 +23,21 @@ function Set-ExtensionVersion([string]$dir) {
     [IO.File]::WriteAllText($m, $json)
 }
 
+function Copy-DiscordSetup([string]$destination) {
+    $folder = Join-Path $destination 'discord-setup'
+    $plugin = Join-Path $folder 'screenTime.desktop'
+    New-Item -ItemType Directory -Force $plugin | Out-Null
+    Copy-Item "$root\vencord\Install-ScreenTime-Discord.bat", "$root\vencord\Install-ScreenTime-Discord.ps1", "$root\vencord\Enable-ScreenTime.cjs" -Destination $folder -Force
+    Copy-Item "$root\vencord\screenTime.desktop\index.ts", "$root\vencord\screenTime.desktop\native.ts" -Destination $plugin -Force
+}
+
 if ($Dev) {
     dotnet publish "$root\ScreenTime\ScreenTime.csproj" -c Release -r win-x64 --self-contained false `
         -p:PublishSingleFile=true -p:Version=$Version -o $dist --nologo -v quiet
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Copy-Item -Recurse -Force "$root\extension\*" "$dist\extension\"
     Set-ExtensionVersion "$dist\extension"
+    Copy-DiscordSetup $dist
     Write-Host "Built: $dist\ScreenTime.exe (dev)"
     exit 0
 }
@@ -42,6 +51,7 @@ dotnet publish "$root\ScreenTime\ScreenTime.csproj" -c Release -r win-x64 --self
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item -Recurse "$root\extension" "$build\app\extension"
 Set-ExtensionVersion "$build\app\extension"
+Copy-DiscordSetup "$build\app"
 [IO.Compression.ZipFile]::CreateFromDirectory("$build\app", "$build\payload.zip", [IO.Compression.CompressionLevel]::Optimal, $false)
 
 Write-Host "2/3  Building the installer..."

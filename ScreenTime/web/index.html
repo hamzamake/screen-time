@@ -122,6 +122,16 @@ table.data td:last-child,table.data th:last-child{text-align:right;font-variant-
 .lists{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .search{flex:1;min-width:120px;max-width:220px;background:var(--plane);border:1px solid var(--border);border-radius:8px;padding:5px 10px}
 .rows{display:flex;flex-direction:column}
+.discord-rankings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px}
+.discord-ranking{border:1px solid var(--border);border-radius:10px;padding:12px;min-width:0}
+.discord-ranking h3{margin:0 0 6px;font-size:14px}
+.discord-ranking ol{margin:0;padding:0;list-style:none}
+.discord-ranking li{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:7px 0;border-bottom:1px solid var(--border)}
+.discord-ranking li:last-child{border-bottom:0}
+.discord-ranking li span:first-child{overflow-wrap:anywhere}
+.discord-ranking small,.discord-help{color:var(--muted);font-size:12px}
+.discord-ranking .value{white-space:nowrap;font-variant-numeric:tabular-nums}
+#discordMetric{padding:4px 8px;border:1px solid var(--border);border-radius:7px;background:var(--plane)}
 .row{display:flex;align-items:stretch;border-radius:9px}
 .row:hover,.row:focus-within{background:var(--hover)}
 .row.sel{background:var(--accent-wash)}
@@ -350,6 +360,19 @@ kbd{font:11px var(--font);border:1px solid var(--border);border-bottom-width:2px
     <div class="tip" id="allTip"></div>
   </section>
 
+  <section class="card section" id="discordCard">
+    <div class="card-head">
+      <h2>Discord</h2><span class="meta" id="discordStatus"></span><span class="spacer"></span>
+      <select id="discordMetric" aria-label="Rank Discord activity by">
+        <option value="sent">Messages sent</option>
+        <option value="viewed">Screen time</option>
+        <option value="voice">Voice time</option>
+      </select>
+    </div>
+    <div class="discord-rankings" id="discordRankings"></div>
+    <p class="discord-help" id="discordHelp"></p>
+  </section>
+
   <section class="card section" id="heatCard" hidden>
     <div class="card-head"><h2 id="heatTitle">Weekly pattern</h2><span class="meta">average per weekday and hour</span></div>
     <div class="heat-wrap" id="heatWrap"><div class="heat" id="heat"></div><div class="tip" id="heatTip"></div></div>
@@ -378,7 +401,7 @@ kbd{font:11px var(--font);border:1px solid var(--border);border-bottom-width:2px
   </section>
 
   <footer>
-    <a href="/api/export.csv" download>Export all data (CSV)</a>
+    <a href="/api/export.csv" download>Export app and website data (CSV)</a>
     <button class="linkish" id="importBtn">Import from ActivityWatch</button>
     <label><input type="checkbox" id="showHidden"> <span id="showHiddenLabel">Show hidden</span></label>
     <span><kbd>←</kbd> <kbd>→</kbd> change period · <kbd>T</kbd> <kbd>W</kbd> <kbd>M</kbd> <kbd>A</kbd> ranges · <kbd>/</kbd> search · <kbd>P</kbd> pause · <kbd>Esc</kbd> clear</span>
@@ -616,12 +639,42 @@ function render() {
 
   renderLimits();
   renderTrackers();
+  renderDiscord();
   renderChart();
   renderHeat();
   renderAll();
   renderList('apps', d.apps, $('appSearch').value);
   renderList('sites', d.sites, $('siteSearch').value);
 }
+
+function renderDiscord() {
+  const discord = state.data?.discord;
+  const metric = $('discordMetric').value;
+  const items = discord?.items ?? [];
+  $('discordStatus').textContent = discord?.connected ? 'Connector active' : 'Connector offline';
+  $('discordHelp').textContent = !discord?.connected && !items.length
+    ? 'Enable the ScreenTime plugin in Vencord to start collecting new activity.'
+    : {
+        sent: 'People are ranked by DMs, replies and direct mentions you sent.',
+        viewed: 'Screen time follows the channel in the foreground while you’re active.',
+        voice: 'People are ranked by time spent in the same call or voice channel.',
+      }[metric];
+  const ordered = items.filter(item => item[metric] > 0)
+    .sort((a, b) => b[metric] - a[metric] || a.name.localeCompare(b.name));
+  const groups = [['guild', 'Servers'], ['channel', 'Channels and DMs']];
+  if (metric !== 'viewed') groups.push(['person', 'People']);
+  $('discordRankings').innerHTML = groups.map(([kind, label]) => {
+    const rows = ordered.filter(item => item.kind === kind).slice(0, 10);
+    const list = rows.map(item => {
+      const amount = metric === 'sent' ? item.sent.toLocaleString() : fmtDur(item[metric]);
+      const guild = item.guild ? '<br><small>' + esc(item.guild) + '</small>' : '';
+      return '<li><span>' + esc(item.name) + guild + '</span><span class="value">' + amount + '</span></li>';
+    }).join('');
+    return '<div class="discord-ranking"><h3>' + label + '</h3>'
+      + (list ? '<ol>' + list + '</ol>' : '<small>No activity in this range</small>') + '</div>';
+  }).join('');
+}
+$('discordMetric').addEventListener('change', renderDiscord);
 
 // ---- browser trackers (groups of browser installations / profiles) ----
 function seenText(b) {
@@ -1561,6 +1614,9 @@ async function openSettings() {
       <label>Browser trackers</label>
       <p style="font-size:12.5px;margin:0 0 8px">Group your browsers and profiles (e.g. Work, Personal) and choose what counts toward “All Time”.</p>
       <button type="button" class="btn" id="sTrackers">Manage browser trackers…</button>
+      <h4>Discord</h4>
+      <button type="button" class="btn" id="sDiscord">Install Discord plugin</button>
+      <p class="upd-status" id="sDiscordStatus" role="status" hidden></p>
       <h4>Updates</h4>
       <label class="setting"><input type="checkbox" id="sUpdCheck"${st.updateCheck ? ' checked' : ''}>
         <span><b>Check for updates automatically</b><small>Looks at Screen Time's releases on GitHub. Nothing about you is sent.</small></span></label>
@@ -1604,6 +1660,20 @@ async function openSettings() {
   };
   showUpd(state.now && state.now.update);
   $('sTrackers').onclick = () => openTrackers();
+  $('sDiscord').onclick = async ({ currentTarget: button }) => {
+    const status = $('sDiscordStatus');
+    button.disabled = true;
+    status.hidden = false;
+    status.textContent = 'Opening Discord setup…';
+    try {
+      await api.post('/api/discord/setup', {});
+      status.textContent = 'Continue in the Screen Time setup window.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
   $('sCheck').onclick = async () => {
     $('sCheck').disabled = true;
     showUpd(await checkUpdates());

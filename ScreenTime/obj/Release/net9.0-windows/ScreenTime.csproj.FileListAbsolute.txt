@@ -26,3 +26,7 @@ C:\Users\HamzaTom\AppData\Local\Temp\claude\bdd10b4f83f4904a\69107261-47f5-4afa-
 C:\Users\HamzaTom\AppData\Local\Temp\claude\bdd10b4f83f4904a\69107261-47f5-4afa-8ff6-5a66d53024ba\scratchpad\build\ScreenTime.deps.json
 C:\Users\HamzaTom\AppData\Local\Temp\claude\bdd10b4f83f4904a\69107261-47f5-4afa-8ff6-5a66d53024ba\scratchpad\build\ScreenTime.runtimeconfig.json
 C:\Users\HamzaTom\AppData\Local\Temp\claude\bdd10b4f83f4904a\69107261-47f5-4afa-8ff6-5a66d53024ba\scratchpad\build\ScreenTime.dll
+C:\Users\HamzaTom\AppData\Local\Packages\openai.codex_2p2nqsd0c76g0\AC\#!sandbox.{e7126cb1-53d3-4ddd-b3fd-b98caf734334}\Temp\screen-time-discord-build\ScreenTime.exe
+C:\Users\HamzaTom\AppData\Local\Packages\openai.codex_2p2nqsd0c76g0\AC\#!sandbox.{e7126cb1-53d3-4ddd-b3fd-b98caf734334}\Temp\screen-time-discord-build\ScreenTime.deps.json
+C:\Users\HamzaTom\AppData\Local\Packages\openai.codex_2p2nqsd0c76g0\AC\#!sandbox.{e7126cb1-53d3-4ddd-b3fd-b98caf734334}\Temp\screen-time-discord-build\ScreenTime.runtimeconfig.json
+C:\Users\HamzaTom\AppData\Local\Packages\openai.codex_2p2nqsd0c76g0\AC\#!sandbox.{e7126cb1-53d3-4ddd-b3fd-b98caf734334}\Temp\screen-time-discord-build\ScreenTime.dll

@@ -28,6 +28,8 @@ internal static class Program
         }
 
         bool setupExtension = Has("--setup-extension");
+        bool offerDiscordSetup = Has("--offer-discord-setup");
+        bool updatedByApp = Has("--updated-by-app");
         using var mutex = new Mutex(true, @"Local\ScreenTimeTracker.SingleInstance", out bool firstInstance);
         if (!firstInstance)
         {
@@ -35,7 +37,7 @@ internal static class Program
             {
                 // Screen Time is already running: show just the wizard (it talks to the running app).
                 ApplicationConfiguration.Initialize();
-                Application.Run(new ExtensionWizard());
+                Application.Run(new ExtensionWizard(offerDiscordSetup));
             }
             else OpenDashboard();   // already running: launching again just opens the dashboard
             return;
@@ -54,7 +56,7 @@ internal static class Program
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
-        Application.Run(new TrayApp(db, installedBySetup: Has("--installed"), showExtensionWizard: setupExtension));
+        Application.Run(new TrayApp(db, installedBySetup: Has("--installed"), showExtensionWizard: setupExtension, offerDiscordSetup: offerDiscordSetup, updatedByApp: updatedByApp));
     }
 
     public static void OpenDashboard()
@@ -81,11 +83,14 @@ internal sealed class TrayApp : ApplicationContext
     private DateTime _pausedUntil = DateTime.MaxValue;
     private int _lastBackupDay;
     private bool _shutDown;
+    private const string DiscordUpdateOffer = "discord_update_offer";
+    private bool _discordUpdatePending, _discordSetupOpen;
+    private long _discordOfferAfter;
     private bool _handoff;   // closing because the installer asked (an update): the next version carries on
     private readonly EventWaitHandle _quitEvent;
     private readonly RegisteredWaitHandle _quitWait;
 
-    public TrayApp(Db db, bool installedBySetup, bool showExtensionWizard)
+    public TrayApp(Db db, bool installedBySetup, bool showExtensionWizard, bool offerDiscordSetup = false, bool updatedByApp = false)
     {
         _db = db;
         _db.StartSession();
@@ -127,6 +132,7 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.AddRange([
             open, new ToolStripSeparator(), _resumeItem, _pauseMenu, _idleMenu, _mediaItem, _macroItem, _openItem, _startupItem, new ToolStripSeparator(),
             new ToolStripMenuItem("Set up browser extension…", null, (_, _) => ExtensionWizard.ShowWizard()),
+            new ToolStripMenuItem("Set up Discord tracking", null, (_, _) => ShowDiscordSetup()),
             new ToolStripMenuItem("Open data folder", null, (_, _) => OpenFolder()),
             _updateItem,
             new ToolStripMenuItem("Exit", null, (_, _) => ExitThread()),
@@ -135,7 +141,7 @@ internal sealed class TrayApp : ApplicationContext
 
         // The installer (when updating) and the uninstaller ask a running copy to save and exit through this event.
         _quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Installer.QuitEventName);
-        var ui = SynchronizationContext.Current;
+        var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _settings.Changed += () => ui?.Post(_ => RefreshSettingsChecks(), null);   // may come from the dashboard (server thread)
         _updater.Changed += () => ui?.Post(_ => OnUpdaterChanged(), null);
         _quitWait = ThreadPool.RegisterWaitForSingleObject(_quitEvent, (_, _) => ui?.Post(_ => { _handoff = true; ExitThread(); }, null), null, Timeout.Infinite, true);
@@ -176,6 +182,7 @@ internal sealed class TrayApp : ApplicationContext
         _server = new WebServer(db, _tracker, _settings, _updater, Program.Port)
         {
             PausedUntil = () => _tracker.Paused ? _pausedUntil : null,
+            OpenDiscordSetup = () => ui.Post(_ => ShowDiscordSetup(), null),
             SetPause = until => ui?.Post(_ => { if (until == null) Resume(); else Pause(until.Value); }, null),
         };
         try
@@ -199,14 +206,56 @@ internal sealed class TrayApp : ApplicationContext
             {
                 if (_tracker.Paused && _pausedUntil != DateTime.MaxValue && DateTime.Now >= _pausedUntil) Resume();
                 if (_tracker.Tick()) EveryMinute();
+                CheckDiscordUpdateOffer();
             }
             catch { }
         };
         _timer.Start();
         UpdateTooltip();
         AnnounceNewVersion();
+        string offer = _db.GetMeta(DiscordUpdateOffer);
+        string pending = "pending:" + Updater.CurrentText;
+        if (updatedByApp && !showExtensionWizard && offer != Updater.CurrentText && DiscordSetup.Available &&
+            DiscordSetup.HasDesktopClient && !_db.HasDiscordHistory())
+        {
+            _db.SetMeta(DiscordUpdateOffer, pending);
+            offer = pending;
+        }
+        _discordUpdatePending = offer == pending;
+        _discordOfferAfter = Environment.TickCount64 + 10_000;
         _updater.Start();
-        if (showExtensionWizard) ExtensionWizard.ShowWizard();
+        if (showExtensionWizard) ExtensionWizard.ShowWizard(offerDiscordSetup);
+    }
+
+    private void CheckDiscordUpdateOffer()
+    {
+        if (!_discordUpdatePending || _discordSetupOpen || Environment.TickCount64 < _discordOfferAfter ||
+            _tracker.Locked || Native.GetForegroundWindow() == IntPtr.Zero ||
+            unchecked((uint)Environment.TickCount - Native.LastInputTick()) > 30_000)
+            return;
+
+        if (_tracker.DiscordConnected || _db.HasDiscordHistory() || !DiscordSetup.Available || !DiscordSetup.HasDesktopClient)
+        {
+            _db.SetMeta(DiscordUpdateOffer, Updater.CurrentText);
+            _discordUpdatePending = false;
+            return;
+        }
+
+        ShowDiscordSetup();
+    }
+
+    private void ShowDiscordSetup()
+    {
+        if (_shutDown || _discordSetupOpen) return;
+        if (_discordUpdatePending)
+        {
+            _db.SetMeta(DiscordUpdateOffer, Updater.CurrentText);
+            _discordUpdatePending = false;
+        }
+
+        _discordSetupOpen = true;
+        try { DiscordSetup.Offer(null); }
+        finally { _discordSetupOpen = false; }
     }
 
     /// <summary>First start after an update: say so (and the reason, if an automatic update failed).</summary>

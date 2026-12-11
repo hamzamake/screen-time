@@ -143,6 +143,25 @@ Vivaldi profiles = two browsers). Group them into trackers like **Work** and **P
   Nothing has to be set up per browser except (optionally) its group. All times use the PC's clock.
 - Browsing recorded before this feature (and ActivityWatch imports) can't be split by profile; it appears as
   **Earlier browsing (before trackers)**, which you can assign to a group or exclude.
+## Discord tracking with Vencord
+
+Screen Time setup offers Discord tracking after the browser extension wizard. After an in-app update, it also offers setup when Discord is installed and Screen Time has no Discord tracking history. You can open setup any time through **Settings → Discord → Install Discord plugin** or **Set up Discord tracking** in the tray menu. With an existing Vencord source checkout, the setup builds the plugin, enables it, and restarts Discord. It reuses the checkout linked to Discord when present and keeps existing Vencord themes, plugins, and settings.
+
+To set it up manually:
+
+1. Update the Windows Screen Time app with a build that includes the Discord connector.
+2. Copy the complete `vencord/screenTime.desktop` folder into `src/userplugins` in your Vencord source checkout.
+3. In that checkout, run `pnpm build --dev`. If Vencord is not injected yet, run `pnpm inject` and select your Discord installation.
+4. Fully quit and reopen Discord, then enable **ScreenTime** under **Vencord → Plugins**. The Screen Time dashboard's **Discord** section should show **Connector active**.
+
+The dashboard's selected date range applies to all three Discord rankings:
+
+- **Messages sent** ranks servers and channels by your messages. People get credit for one-to-one DMs, direct mentions and identifiable replies. A group DM message without a direct mention or reply counts toward the group, not every member.
+- **Screen time** uses Screen Time's existing Windows foreground and idle tracking, split by the channel you were viewing.
+- **Voice time** uses the actual Discord voice connection, including quiet or muted calls. The people ranking measures time in the same call or voice channel. With **Track background voice** enabled, the Discord app's background time also uses the connector's voice state while it is connected.
+
+Collection starts when both the app and plugin are running. Pause and PC lock stop collection. The plugin sends activity over loopback and saves aggregated counts and durations locally. It sends names and IDs for attribution. No message text, attachments, recordings or Discord tokens are collected.
+
 ## Tray menu
 
 - Today's total and top 5 apps (right in the menu)

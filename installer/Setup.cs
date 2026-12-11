@@ -72,7 +72,7 @@ namespace ScreenTimeSetup
                 try
                 {
                     Install.Run(o, null);
-                    if (!o.NoStart) Install.LaunchApp(o.Dir, o.Update ? "" : "--installed");
+                    if (!o.NoStart) Install.LaunchApp(o.Dir, o.Update ? "--updated-by-app" : "--installed");
                     return 0;
                 }
                 catch (Exception ex)
@@ -197,7 +197,7 @@ namespace ScreenTimeSetup
             if (running.Length == 0) return;
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:47321/api/summary?from=0&to=0");   // makes it write pending data
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:47321/api/summary");   // makes it write pending data
                 req.Timeout = 3000;
                 using (req.GetResponse()) { }
             }
@@ -465,7 +465,7 @@ namespace ScreenTimeSetup
                 case Page.Done:
                     // The app is already running; this opens its browser-extension wizard as the next step.
                     _continued = true;
-                    if (!_o.NoStart) Install.LaunchApp(_o.Dir, "--setup-extension");
+                    if (!_o.NoStart) Install.LaunchApp(_o.Dir, "--setup-extension --offer-discord-setup");
                     Close();
                     break;
             }
@@ -478,7 +478,7 @@ namespace ScreenTimeSetup
             {
                 // Closed with the X on the last page: still offer the extension step.
                 _continued = true;
-                Install.LaunchApp(_o.Dir, "--setup-extension");
+                Install.LaunchApp(_o.Dir, "--setup-extension --offer-discord-setup");
             }
             base.OnFormClosing(e);
         }
