@@ -135,6 +135,7 @@ internal sealed partial class Tracker
 
         lock (_sync)
         {
+            if (!Paused) CountDiscordVoice(now, delta, idle >= (uint)IdleTimeoutMs);
             if (Paused || Locked)
             {
                 _pending.Clear();
@@ -164,7 +165,6 @@ internal sealed partial class Tracker
                     if (hwnd == IntPtr.Zero) { _hwnd = IntPtr.Zero; _appId = -1; _exe = null; _appName = null; }
                     else Resolve(hwnd);
                 }
-                CountDiscordVoice(now, delta);
                 if (_trackBackgroundVoice)
                 {
                     if (delta == 0) ResetVoiceSample();

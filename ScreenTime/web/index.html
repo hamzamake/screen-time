@@ -131,7 +131,16 @@ table.data td:last-child,table.data th:last-child{text-align:right;font-variant-
 .discord-ranking li span:first-child{overflow-wrap:anywhere}
 .discord-ranking small,.discord-help{color:var(--muted);font-size:12px}
 .discord-ranking .value{white-space:nowrap;font-variant-numeric:tabular-nums}
-#discordMetric{padding:4px 8px;border:1px solid var(--border);border-radius:7px;background:var(--plane)}
+#discordMetric,.discord-compare select{padding:4px 8px;border:1px solid var(--border);border-radius:7px;background:var(--plane)}
+.discord-options{display:flex;align-items:center;flex-wrap:wrap;gap:10px 18px;margin-bottom:12px}
+.discord-options label{display:inline-flex;align-items:center;gap:6px}
+.discord-options .meta{color:var(--muted);font-size:12px}
+.discord-compare{margin-top:12px}
+.discord-compare h3{font-size:14px;margin:0 0 8px}
+.discord-compare .inline{flex-wrap:wrap}
+.discord-compare select{max-width:min(100%,250px)}
+.discord-compare table{width:100%;margin-top:8px;border-collapse:collapse;text-align:left}
+.discord-compare td,.discord-compare th{padding:6px;border-bottom:1px solid var(--border)}
 .row{display:flex;align-items:stretch;border-radius:9px}
 .row:hover,.row:focus-within{background:var(--hover)}
 .row.sel{background:var(--accent-wash)}
@@ -364,12 +373,25 @@ kbd{font:11px var(--font);border:1px solid var(--border);border-bottom-width:2px
     <div class="card-head">
       <h2>Discord</h2><span class="meta" id="discordStatus"></span><span class="spacer"></span>
       <select id="discordMetric" aria-label="Rank Discord activity by">
+        <option value="voice" selected>Voice time</option>
         <option value="sent">Messages sent</option>
         <option value="viewed">Screen time</option>
-        <option value="voice">Voice time</option>
       </select>
     </div>
+    <div class="discord-options" id="discordVoiceOptions">
+      <label><input type="checkbox" id="discordHideAfk"> Exclude AFK</label>
+      <label><input type="checkbox" id="discordHideAlone"> Exclude time alone</label>
+      <strong id="discordVoiceTotal"></strong><span class="meta" id="discordVoiceBreakdown"></span>
+    </div>
     <div class="discord-rankings" id="discordRankings"></div>
+    <div class="discord-compare" id="discordCompare" hidden>
+      <h3>Compare people</h3>
+      <div class="inline">
+        <label>First person <select id="discordPersonA"></select></label>
+        <label>Second person <select id="discordPersonB"></select></label>
+      </div>
+      <div id="discordComparison"></div>
+    </div>
     <p class="discord-help" id="discordHelp"></p>
   </section>
 
@@ -647,34 +669,82 @@ function render() {
   renderList('sites', d.sites, $('siteSearch').value);
 }
 
+function discordVoiceAmount(item, hideAfk, hideAlone) {
+  const [together, afk, alone, afkAlone] = item.voiceStates ?? [0, 0, 0, 0];
+  return !hideAfk && !hideAlone ? item.voice
+    : together + (hideAfk ? 0 : afk) + (hideAlone ? 0 : alone) + (hideAfk || hideAlone ? 0 : afkAlone);
+}
+
 function renderDiscord() {
   const discord = state.data?.discord;
   const metric = $('discordMetric').value;
   const items = discord?.items ?? [];
+  const isVoice = metric === 'voice';
+  const hideAfk = $('discordHideAfk').checked;
+  const hideAlone = $('discordHideAlone').checked;
+  const amount = item => isVoice ? discordVoiceAmount(item, hideAfk, hideAlone) : item[metric];
+  $('discordVoiceOptions').hidden = !isVoice;
+  const channels = items.filter(item => item.kind === 'channel');
+  if (isVoice) {
+    let older = 0, afk = 0, alone = 0;
+    for (const channel of channels) {
+      const [together, idle, solo, idleSolo] = channel.voiceStates ?? [0, 0, 0, 0];
+      afk += idle + idleSolo;
+      alone += solo + idleSolo;
+      older += channel.voice - together - idle - solo - idleSolo;
+    }
+    $('discordVoiceTotal').textContent = fmtDur(channels.reduce((sum, item) => sum + amount(item), 0)) + ' in voice';
+    const breakdown = [fmtDur(afk) + ' AFK', fmtDur(alone) + ' alone'];
+    if (older > 0) breakdown.push(fmtDur(older) + ' without AFK or alone details' + (hideAfk || hideAlone ? ' (excluded)' : ''));
+    $('discordVoiceBreakdown').textContent = breakdown.join(' · ');
+  }
   $('discordStatus').textContent = discord?.connected ? 'Connector active' : 'Connector offline';
   $('discordHelp').textContent = !discord?.connected && !items.length
     ? 'Enable the ScreenTime plugin in Vencord to start collecting new activity.'
     : {
         sent: 'People are ranked by DMs, replies and direct mentions you sent.',
         viewed: 'Screen time follows the channel in the foreground while you’re active.',
-        voice: 'People are ranked by time spent in the same call or voice channel.',
+        voice: 'AFK uses your idle timeout, PC lock, or a server’s AFK channel. Speaking time is estimated from Discord’s speaking indicator.',
       }[metric];
-  const ordered = items.filter(item => item[metric] > 0)
-    .sort((a, b) => b[metric] - a[metric] || a.name.localeCompare(b.name));
+  const ordered = items.filter(item => amount(item) > 0)
+    .sort((a, b) => amount(b) - amount(a) || a.name.localeCompare(b.name));
   const groups = [['guild', 'Servers'], ['channel', 'Channels and DMs']];
   if (metric !== 'viewed') groups.push(['person', 'People']);
   $('discordRankings').innerHTML = groups.map(([kind, label]) => {
     const rows = ordered.filter(item => item.kind === kind).slice(0, 10);
     const list = rows.map(item => {
-      const amount = metric === 'sent' ? item.sent.toLocaleString() : fmtDur(item[metric]);
+      const displayed = metric === 'sent' ? item.sent.toLocaleString() : fmtDur(amount(item));
       const guild = item.guild ? '<br><small>' + esc(item.guild) + '</small>' : '';
-      return '<li><span>' + esc(item.name) + guild + '</span><span class="value">' + amount + '</span></li>';
+      return '<li><span>' + esc(item.name) + guild + '</span><span class="value">' + displayed + '</span></li>';
     }).join('');
     return '<div class="discord-ranking"><h3>' + label + '</h3>'
       + (list ? '<ol>' + list + '</ol>' : '<small>No activity in this range</small>') + '</div>';
   }).join('');
+  const people = items.filter(item => item.kind === 'person' && item.voice > 0)
+    .sort((a, b) => amount(b) - amount(a) || a.name.localeCompare(b.name));
+  $('discordCompare').hidden = !isVoice || people.length < 2;
+  if ($('discordCompare').hidden) return;
+  const first = $('discordPersonA'), second = $('discordPersonB');
+  function fill(select, exclude, fallback) {
+    const selected = select.value;
+    const choices = people.filter(person => String(person.id) !== exclude);
+    const markup = choices.map(person => '<option value="' + person.id + '">' + esc(person.name) + '</option>').join('');
+    if (select.innerHTML !== markup) select.innerHTML = markup;
+    select.value = choices.some(person => String(person.id) === selected) ? selected : String(choices[fallback]?.id ?? choices[0].id);
+  }
+  fill(first, second.value, 0);
+  fill(second, first.value, 0);
+  const selected = [first, second].map(select => people.find(person => String(person.id) === select.value));
+  const row = (title, metric) => '<tr><th scope="row">' + title + '</th>'
+    + selected.map(person => '<td>' + fmtDur(metric(person)) + '</td>').join('') + '</tr>';
+  $('discordComparison').innerHTML = '<table><thead><tr><th scope="col">Voice time</th>'
+    + selected.map(person => '<th scope="col">' + esc(person.name) + '</th>').join('') + '</tr></thead><tbody>'
+    + row('Time together', amount)
+    + row('My speaking time while together', person => person.speaking + (hideAfk ? 0 : person.speakingAfk))
+    + '</tbody></table>';
 }
-$('discordMetric').addEventListener('change', renderDiscord);
+for (const id of ['discordMetric', 'discordHideAfk', 'discordHideAlone', 'discordPersonA', 'discordPersonB'])
+  $(id).addEventListener('change', renderDiscord);
 
 // ---- browser trackers (groups of browser installations / profiles) ----
 function seenText(b) {

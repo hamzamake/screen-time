@@ -6,7 +6,7 @@
 
 import definePlugin, { PluginNative } from "@utils/types";
 import type { Channel, Message, MessageJSON } from "@vencord/discord-types";
-import { ChannelStore, GuildStore, MessageStore, RTCConnectionStore, SelectedChannelStore, UserStore, VoiceStateStore } from "@webpack/common";
+import { ChannelRTCStore, ChannelStore, GuildStore, MessageStore, RTCConnectionStore, SelectedChannelStore, UserStore, VoiceStateStore } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.ScreenTime as PluginNative<typeof import("./native")>;
 
@@ -59,13 +59,23 @@ function update(force = false) {
             const viewId = me && /^\/channels\/(?:@me|\d+)\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1];
             const voiceId = me && RTCConnectionStore?.isConnected()
                 ? RTCConnectionStore.getChannelId() : undefined;
-            const voice = channelInfo(voiceId ? ChannelStore?.getChannel(voiceId) : undefined);
-            const peers = voiceId
-                ? Object.keys(VoiceStateStore?.getVoiceStatesForChannel(voiceId) ?? {})
-                    .filter(id => id !== me?.id).sort().slice(0, 256).map(person)
-                : [];
+            const voiceChannel = voiceId ? ChannelStore?.getChannel(voiceId) : undefined;
+            const voice = channelInfo(voiceChannel);
+            const voiceStates = voiceId ? VoiceStateStore?.getVoiceStatesForChannel(voiceId) : undefined;
+            const peerIds = new Set(Object.keys(voiceStates ?? {}));
+            if (voiceId && !voiceChannel?.guild_id) {
+                for (const id of RTCConnectionStore?.getUserIds?.() ?? []) {
+                    if (RTCConnectionStore.isUserConnected?.(id) !== false) peerIds.add(id);
+                }
+            }
+            if (me) peerIds.delete(me.id);
+            const peers = [...peerIds].filter(id => !UserStore?.getUser(id)?.bot).sort().slice(0, 256).map(person);
+            const guildId = voiceChannel?.guild_id;
+            const afkChannel = Boolean(voiceId && guildId && GuildStore?.getGuild(guildId)?.afkChannelId === voiceId);
+            const speaking = Boolean(voiceId && me
+                && ChannelRTCStore?.getSpeakingParticipants?.(voiceId)?.some(p => p.user?.id === me.id));
             const view = channelInfo(viewId ? ChannelStore?.getChannel(viewId) : undefined);
-            const body = JSON.stringify({ snapshot: { view, voice, peers } });
+            const body = JSON.stringify({ snapshot: { view, voice, peers, afkChannel, speaking } });
             if ((force || body !== lastSnapshot) && await send(body)) lastSnapshot = body;
         }).catch(() => {});
     }, 0);
@@ -76,7 +86,7 @@ function storeChanged() {
 }
 
 function stores() {
-    return [SelectedChannelStore, RTCConnectionStore, VoiceStateStore, UserStore];
+    return [SelectedChannelStore, RTCConnectionStore, VoiceStateStore, UserStore, ChannelRTCStore];
 }
 
 export default definePlugin({

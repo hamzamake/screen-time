@@ -22,6 +22,45 @@ internal static class DiscordSetup
         });
     }
 
+    public static async Task<(bool Installed, bool Changed, string Error)> RefreshInstalledAsync()
+    {
+        bool installed = false, changed = false;
+        var failures = new List<string>();
+        foreach (var client in FindClients())
+        {
+            try
+            {
+                var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+                {
+                    WorkingDirectory = Folder,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                foreach (string arg in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                           Path.Combine(Folder, "Install-ScreenTime-Discord.ps1"), "-Branch", client.Branch, "-RefreshInstalled" })
+                    start.ArgumentList.Add(arg);
+
+                using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the Discord plugin updater.");
+                var output = process.StandardOutput.ReadToEndAsync();
+                var error = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync().ConfigureAwait(false);
+                if (process.ExitCode is 10 or 11)
+                {
+                    installed = true;
+                    changed |= process.ExitCode == 10;
+                }
+                else if (process.ExitCode != 0)
+                {
+                    failures.Add(client.Name + ": " + ((await output.ConfigureAwait(false)) + (await error.ConfigureAwait(false))).Trim());
+                }
+            }
+            catch (Exception ex) { failures.Add(client.Name + ": " + ex.Message); }
+        }
+        return (installed, changed, failures.Count == 0 ? null : string.Join(Environment.NewLine, failures));
+    }
+
     public static void Offer(IWin32Window owner)
     {
         if (!Available)

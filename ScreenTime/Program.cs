@@ -84,6 +84,8 @@ internal sealed class TrayApp : ApplicationContext
     private int _lastBackupDay;
     private bool _shutDown;
     private const string DiscordUpdateOffer = "discord_update_offer";
+    private const string DiscordRefreshVersion = "discord_refresh_version";
+    private bool _discordRefreshing, _discordPluginInstalled;
     private bool _discordUpdatePending, _discordSetupOpen;
     private long _discordOfferAfter;
     private bool _handoff;   // closing because the installer asked (an update): the next version carries on
@@ -223,18 +225,46 @@ internal sealed class TrayApp : ApplicationContext
         }
         _discordUpdatePending = offer == pending;
         _discordOfferAfter = Environment.TickCount64 + 10_000;
+        if (DiscordSetup.Available && DiscordSetup.HasDesktopClient && _db.GetMeta(DiscordRefreshVersion) != Updater.CurrentText)
+            ui.Post(_ => RefreshDiscordPlugin(), null);
         _updater.Start();
         if (showExtensionWizard) ExtensionWizard.ShowWizard(offerDiscordSetup);
     }
 
+    private async void RefreshDiscordPlugin()
+    {
+        if (_shutDown) return;
+        _discordRefreshing = true;
+        try
+        {
+            var result = await DiscordSetup.RefreshInstalledAsync();
+            if (_shutDown) return;
+            _discordPluginInstalled = result.Installed;
+            if (result.Error == null)
+                _db.SetMeta(DiscordRefreshVersion, Updater.CurrentText);
+            else
+            {
+                File.WriteAllText(Path.Combine(Program.DataDir, "discord-update.log"), result.Error);
+                if (_settings.UpdateNotify)
+                    _tray.ShowBalloonTip(8000, "Discord plugin update couldn't finish",
+                        "Use Install Discord plugin in Screen Time Settings to retry.", ToolTipIcon.Warning);
+            }
+            if (result.Changed && _settings.UpdateNotify)
+                _tray.ShowBalloonTip(8000, "ScreenTime Discord plugin updated",
+                    "The new version loads the next time Discord starts.", ToolTipIcon.Info);
+        }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+        finally { _discordRefreshing = false; }
+    }
+
     private void CheckDiscordUpdateOffer()
     {
-        if (!_discordUpdatePending || _discordSetupOpen || Environment.TickCount64 < _discordOfferAfter ||
+        if (!_discordUpdatePending || _discordSetupOpen || _discordRefreshing || Environment.TickCount64 < _discordOfferAfter ||
             _tracker.Locked || Native.GetForegroundWindow() == IntPtr.Zero ||
             unchecked((uint)Environment.TickCount - Native.LastInputTick()) > 30_000)
             return;
 
-        if (_tracker.DiscordConnected || _db.HasDiscordHistory() || !DiscordSetup.Available || !DiscordSetup.HasDesktopClient)
+        if (_discordPluginInstalled || _tracker.DiscordConnected || _db.HasDiscordHistory() || !DiscordSetup.Available || !DiscordSetup.HasDesktopClient)
         {
             _db.SetMeta(DiscordUpdateOffer, Updater.CurrentText);
             _discordUpdatePending = false;

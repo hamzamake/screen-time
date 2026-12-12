@@ -4,7 +4,7 @@ internal sealed partial class Tracker
 {
     private const long DiscordStaleMs = 10_000;
 
-    private sealed record DiscordClient(long Seen, int AppId, int View, int Voice, int[] Peers);
+    private sealed record DiscordClient(long Seen, int AppId, int View, int Voice, int[] Peers, bool? AfkChannel, bool Speaking);
 
     private readonly Dictionary<uint, DiscordClient> _discordClients = new();
     private readonly HashSet<string> _discordMessages = new(StringComparer.Ordinal);
@@ -31,16 +31,16 @@ internal sealed partial class Tracker
 
             int app = _db.AppId(Path.GetFileName(path), path);
             long now = Environment.TickCount64;
-            if (Paused || Locked)
+            if (Paused)
             {
-                _discordClients[pid] = new DiscordClient(now, app, 0, 0, []);
+                _discordClients[pid] = new DiscordClient(now, app, 0, 0, [], null, false);
                 return;
             }
 
             int view = _db.DiscordChannelId(snapshot.View);
             int voice = _db.DiscordChannelId(snapshot.Voice);
             int[] peers = voice == 0 ? [] : snapshot.Peers.Select(_db.DiscordPersonId).Distinct().ToArray();
-            _discordClients[pid] = new DiscordClient(now, app, view, voice, peers);
+            _discordClients[pid] = new DiscordClient(now, app, view, voice, peers, snapshot.AfkChannel, snapshot.Speaking == true);
         }
     }
 
@@ -64,7 +64,7 @@ internal sealed partial class Tracker
         }
     }
 
-    private void CountDiscordVoice(long now, long delta)
+    private void CountDiscordVoice(long now, long delta, bool idle)
     {
         if (_discordClients.Count == 0) return;
 
@@ -79,9 +79,20 @@ internal sealed partial class Tracker
 
             var time = DateTime.Now;
             int day = Db.DayOf(time);
-            Add(_committed, new Key(day, time.Hour, Bucket.DiscordVoice, client.Voice), delta);
-            foreach (int peer in client.Peers)
-                Add(_committed, new Key(day, time.Hour, Bucket.DiscordVoice, peer), delta);
+            DiscordVoiceFlags flags = 0;
+            if (Locked || client.AfkChannel == true || idle && !client.Speaking) flags |= DiscordVoiceFlags.Afk;
+            if (client.Peers.Length == 0) flags |= DiscordVoiceFlags.Alone;
+            if (client.Speaking) flags |= DiscordVoiceFlags.Speaking;
+
+            Count(client.Voice);
+            foreach (int peer in client.Peers) Count(peer);
+
+            void Count(int id)
+            {
+                Add(_committed, new Key(day, time.Hour, Bucket.DiscordVoice, id), delta);
+                if (client.AfkChannel != null)
+                    Add(_committed, new Key(day, time.Hour, Bucket.DiscordVoiceDetail, id, (int)flags), delta);
+            }
         }
     }
 }

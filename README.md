@@ -147,6 +147,12 @@ Vivaldi profiles = two browsers). Group them into trackers like **Work** and **P
 
 Screen Time setup offers Discord tracking after the browser extension wizard. After an in-app update, it also offers setup when Discord is installed and Screen Time has no Discord tracking history. You can open setup any time through **Settings → Discord → Install Discord plugin** or **Set up Discord tracking** in the tray menu. With an existing Vencord source checkout, the setup builds the plugin, enables it, and restarts Discord. It reuses the checkout linked to Discord when present and keeps existing Vencord themes, plugins, and settings.
 
+The Discord panel defaults to **Voice time**. Use **Exclude AFK** and **Exclude time alone** to change the total and rankings. AFK means the PC reached your idle timeout, the PC is locked, or you joined a server's AFK channel. Discord's speaking indicator keeps an idle but speaking user active. A call with only you and bots counts as time alone. Older voice sessions stay in the unfiltered total because they lack these details.
+
+**Compare people** shows time in the same call and estimated time you were speaking while both of you were there. Time in a group call can count for multiple people.
+
+App updates rebuild the plugin automatically when it's already installed in the linked Vencord source checkout. The new plugin loads the next time Discord starts. Setup preserves your other plugins, themes, and settings.
+
 To set it up manually:
 
 1. Update the Windows Screen Time app with a build that includes the Discord connector.

@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace ScreenTime;
 
-internal enum Bucket : byte { App, Site, AppOpen, SiteOpen, Browser, BrowserSite, AppBackground, DiscordView, DiscordVoice, DiscordSent }
+internal enum Bucket : byte { App, Site, AppOpen, SiteOpen, Browser, BrowserSite, AppBackground, DiscordView, DiscordVoice, DiscordSent, DiscordVoiceDetail }
 
 /// <summary>
 /// One aggregation bucket for one local hour of one local day: usage or open time of an app or a site,
@@ -28,7 +28,7 @@ internal readonly record struct LimitStatus(string Kind, int Target, string Name
 /// </summary>
 internal sealed partial class Db : IDisposable
 {
-    private const int SchemaVersion = 6;
+    private const int SchemaVersion = 7;
 
     private readonly object _lock = new();
     private readonly SqliteDb _s;
@@ -56,6 +56,7 @@ internal sealed partial class Db : IDisposable
         _s.Exec("PRAGMA temp_store=MEMORY");
         Migrate();
         _upDiscord = PrepareDiscordUsage();
+        _upDiscordVoiceDetail = PrepareDiscordVoiceDetail();
 
         _upApp = _s.Prepare("INSERT INTO app_usage(day,hour,app_id,ms) VALUES(?1,?2,?3,?4) ON CONFLICT(day,hour,app_id) DO UPDATE SET ms = ms + excluded.ms");
         _upSite = _s.Prepare("INSERT INTO site_usage(day,hour,site_id,ms) VALUES(?1,?2,?3,?4) ON CONFLICT(day,hour,site_id) DO UPDATE SET ms = ms + excluded.ms");
@@ -109,7 +110,8 @@ internal sealed partial class Db : IDisposable
         if (version < 4) MigrateTo4();
         _s.Exec("CREATE TABLE IF NOT EXISTS app_background(day INTEGER NOT NULL, hour INTEGER NOT NULL, app_id INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(day, hour, app_id)) WITHOUT ROWID");
         if (version < 6) MigrateDiscord();
-        _s.Exec("PRAGMA user_version=6");
+        if (version < 7) MigrateDiscordVoiceDetail();
+        _s.Exec("PRAGMA user_version=7");
     }
 
     private void MigrateTo2()
@@ -402,7 +404,7 @@ internal sealed partial class Db : IDisposable
                 foreach (var (k, ms) in buckets)
                 {
                     if (ms <= 0) continue;
-                    if (k.Kind is Bucket.DiscordView or Bucket.DiscordVoice or Bucket.DiscordSent)
+                    if (k.Kind is Bucket.DiscordView or Bucket.DiscordVoice or Bucket.DiscordSent or Bucket.DiscordVoiceDetail)
                     {
                         WriteDiscordBucket(k, ms);
                         continue;
@@ -958,6 +960,7 @@ internal sealed partial class Db : IDisposable
         lock (_lock)
         {
             _upDiscord.Dispose();
+            _upDiscordVoiceDetail.Dispose();
             _upApp.Dispose(); _upSite.Dispose(); _upAppOpen.Dispose(); _upSiteOpen.Dispose(); _upAppBackground.Dispose(); _upBrowser?.Dispose(); _upBrowserSite?.Dispose(); _insApp.Dispose(); _insSite.Dispose(); _setIcon.Dispose(); _setPath.Dispose();
             try { _s.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { }
             _s.Dispose();
